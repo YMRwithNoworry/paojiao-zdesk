@@ -161,6 +161,7 @@ impl Watcher{
         let accept=accept_label(window).unwrap_or_default();
         let label=control_label(&accept);
         let provisional=part.native&&(open_label(&label)||matches!(label.as_str(),"上传"|"upload")
+            ||qq_upload_signature(part.native,text(window).as_deref(),&accept)
             ||label.starts_with("选择文件夹")||label.starts_with("select folder"));
         if !provisional&&(part.name.0.is_null()||selection_kind_for(window,&part,&accept,None).is_none()){return;}
         self.pending.remove(&key);self.known.insert(key);

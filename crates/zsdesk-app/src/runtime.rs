@@ -24,6 +24,9 @@ const MAX_PACKET:usize=128*1024;
 const MAX_WINDOW_THREADS:usize=16;
 const MAX_IDLE_WINDOW_THREADS:usize=1;
 const WINDOW_IDLE_TIMEOUT:Duration=Duration::from_secs(30);
+fn background_owned(explicit_resident:bool,tray_enabled:bool,desktop_active:bool,services_enabled:bool,window_work_pending:bool)->bool{
+    explicit_resident||tray_enabled||desktop_active||services_enabled||window_work_pending
+}
 fn idle_retirees(mut idle:Vec<(usize,Duration)>)->Vec<usize>{
     idle.sort_by_key(|(_,age)|*age);
     idle.into_iter().enumerate().filter_map(|(rank,(index,age))|(rank>=MAX_IDLE_WINDOW_THREADS||age>=WINDOW_IDLE_TIMEOUT).then_some(index)).collect()
@@ -286,8 +289,9 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
                 }
             }else{break;}
         }
-        let background_owned=explicit_resident||ingress.tray.borrow().enabled()||workers.iter().any(|w|w.kind=="desktop"&&!w.ending)
-            ||!queued.is_empty()||pool.iter().any(|w|w.job.is_some()&&!w.ending);
+        let background_owned=background_owned(explicit_resident,ingress.tray.borrow().enabled(),
+            workers.iter().any(|w|w.kind=="desktop"&&!w.ending),crate::quick_search::needs_background(&profile),
+            !queued.is_empty()||pool.iter().any(|w|w.job.is_some()&&!w.ending));
         WINDOW_BACKGROUND_IDLE.store(!background_owned,std::sync::atomic::Ordering::Release);
         if !quit_started && !workers.iter().any(|w|w.kind=="background") &&
             WINDOW_BACKGROUND_STOPPED.swap(false,std::sync::atomic::Ordering::AcqRel) && background_owned{
@@ -348,5 +352,10 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
         assert!(idle_retirees(vec![(3,Duration::from_secs(29))]).is_empty());
         assert_eq!(idle_retirees(vec![(3,Duration::from_secs(30))]),vec![3]);
         assert!(idle_retirees(Vec::new()).is_empty());
+    }
+    #[test]fn configured_background_services_keep_the_window_host_alive(){
+        assert!(background_owned(false,false,false,true,false));
+        assert!(background_owned(false,false,false,false,true));
+        assert!(!background_owned(false,false,false,false,false));
     }
 }

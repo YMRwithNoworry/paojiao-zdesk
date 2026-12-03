@@ -58,6 +58,12 @@ fn parts(dialog:HWND)->Parts{
 fn open_label(value:&str)->bool{let value=control_label(value);
     if value.contains("文件夹")||value.contains("folder"){return false;}
     value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")}
+fn qq_upload_signature(native:bool,title:Option<&str>,accept:&str)->bool{
+    native&&control_label(accept)=="确认"&&title.is_some_and(|title|control_label(title)=="请选择")
+}
+fn qq_upload_kind(native:bool,title:Option<&str>,accept:&str,visible_types:bool)->Option<SelectionKind>{
+    (visible_types&&qq_upload_signature(native,title,accept)).then_some(SelectionKind::Files)
+}
 fn selection_kind(accept:&str,visible_types:bool,folder_field:bool)->Option<SelectionKind>{
     let accept=control_label(accept);
     if accept.is_empty()||accept.starts_with("保存")||accept.starts_with("另存")||accept.starts_with("save")
@@ -82,6 +88,7 @@ fn accept_label(dialog:HWND)->Option<String>{
 }
 fn selection_kind_for(dialog:HWND,parts:&Parts,accept:&str,automation:Option<&IUIAutomation>)->Option<SelectionKind>{
     let visible_types=control_visible(parts.types);
+    if let Some(kind)=qq_upload_kind(parts.native,text(dialog).as_deref(),accept,visible_types){return Some(kind);}
     let folder_field=parts.folder_label||text(dialog).is_some_and(|title|folder_title(&title))
         ||(!visible_types&&automation.is_some_and(|automation|folder_field_label(automation,parts.name)));
     selection_kind(accept,visible_types,folder_field)
@@ -510,6 +517,15 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
         assert!(!control_visible(types));Ok(())
     }
     #[test]fn only_open_dialogs_are_admitted(){for value in ["打开(&O)","Open","选择文件"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
+    #[test]fn qq_native_upload_confirm_is_admitted_only_for_its_file_picker(){
+        assert!(qq_upload_signature(true,Some("请选择"),"确认"));
+        assert_eq!(qq_upload_kind(true,Some("请选择"),"确认",true),Some(SelectionKind::Files));
+        assert_eq!(qq_upload_kind(true,Some("请选择"),"确认",false),None);
+        assert_eq!(qq_upload_kind(false,Some("请选择"),"确认",true),None);
+        assert_eq!(qq_upload_kind(true,Some("选择文件夹"),"确认",true),None);
+        assert_eq!(qq_upload_kind(true,Some("请选择"),"打开(&O)",true),None);
+        assert_eq!(selection_kind("确认",true,false),None);
+    }
     #[test]fn folder_selection_requires_an_explicit_folder_contract(){
         for label in ["选择文件夹","选择此文件夹","Select Folder","Choose directory"]{
             assert_eq!(selection_kind(label,false,false),Some(SelectionKind::Folders));assert_eq!(selection_kind(label,true,false),None);
