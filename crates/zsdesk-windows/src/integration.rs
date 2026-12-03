@@ -4,8 +4,8 @@
 //! injected. Before any write every affected value is recorded (data, type or
 //! absence) in a backup file; a failed write rolls back immediately and
 //! "恢复系统资源管理器" restores values still matching our recorded writes.
-//! `Folder` (Control Panel and other
-//! virtual folders) is left with Explorer; This PC has an explicit owned verb.
+//! File-system folders, drives, and Folder-class items are routed to ZSDesk;
+//! This PC has an explicit owned verb. Unsupported Shell locations fall back.
 
 use std::{io, path::Path};
 
@@ -27,12 +27,14 @@ pub const FOLDER_DDE_COMMAND:&str=r#"[Open("%V")]"#;
 /// Classes receiving the "使用 ZSDesk 打开" verb.
 const THIS_PC_CLASS:&str=r"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const THIS_PC_ROOT:&str=r"Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-const VERB_CLASSES: [&str; 4] = ["Directory", "Drive", r"Directory\Background",THIS_PC_CLASS];
+const VERB_CLASSES: [&str; 5] = ["Directory", "Drive", "Folder", r"Directory\Background",THIS_PC_CLASS];
 /// Classes whose default verb becomes ZSDesk in default mode.
-const DEFAULT_CLASSES: [&str; 3] = ["Directory", "Drive",THIS_PC_CLASS];
+const DEFAULT_CLASSES: [&str; 4] = ["Directory", "Drive", "Folder",THIS_PC_CLASS];
 const WIN_E_ROOT: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 const WIN_E_COMMAND: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
 const BUILTIN_CLASSES:[&str;2]=["Directory","Drive"];
+const PREVIOUS_BUILTIN_CLASSES:[&str;2]=BUILTIN_CLASSES;
+const ALL_FOLDER_CLASSES:[&str;3]=["Directory","Drive","Folder"];
 const BUILTIN_VERBS:[&str;2]=["open","explore"];
 const VERB_OVERRIDES:[&str;6]=["LegacyDisable","NeverDefault","ProgrammaticAccessOnly","Extended","HideBasedOnVelocityId","ExplorerCommandHandler"];
 
@@ -149,7 +151,7 @@ pub fn this_pc_enabled(exe:&Path)->bool{
 /// Win+E is a separate capability and is deliberately not part of this gate.
 pub fn owns_folder_integration(exe:&Path)->bool{
     let expected=format!("\"{}\" --shell-open \"%V\"",exe.display());
-    BUILTIN_CLASSES.into_iter().all(|class|{
+    ALL_FOLDER_CLASSES.into_iter().all(|class|{
         let shell=format!(r"{CLASSES}\{class}\shell");
         let owned_verb=format!(r"{shell}\{VERB}");
         read_string(&shell,None).as_deref()==Some(VERB)
@@ -168,7 +170,7 @@ pub fn owns_folder_integration(exe:&Path)->bool{
 /// The running default manager may accept a Shell conversation only while its
 /// private folder verbs still select this service and topic.
 pub fn folder_dde_owned(exe:&Path)->bool{
-    owns_folder_integration(exe)&&BUILTIN_CLASSES.into_iter().all(|class|{
+    owns_folder_integration(exe)&&ALL_FOLDER_CLASSES.into_iter().all(|class|{
         dde_values(&format!(r"{CLASSES}\{class}\shell\{VERB}")).into_iter()
             .all(|(key,expected)|read_string(&key,None).as_deref()==Some(expected))
     })
@@ -245,14 +247,10 @@ pub fn upgrade_default(exe:&Path,backup_path:&Path)->io::Result<bool> {
         }
     }
     let (_,keys)=plan(Integration::Default,exe);
+    let folder_class_available=folder_class_available(exe)?;
     let planned:Vec<_>=planned_values(Integration::Default,exe).into_iter()
         .filter(|value|!backup.values.iter().any(|saved|same_value_id(saved,value))&&!protected.contains(&value_group(value))
-            &&BUILTIN_CLASSES.into_iter().all(|class|{
-                let shell=format!(r"{CLASSES}\{class}\shell");
-                let canonical=BUILTIN_VERBS.into_iter().any(|verb|value.key==format!(r"{shell}\{verb}")||value.key==format!(r"{shell}\{verb}\command"));
-                !canonical||(read_string(&shell,None).as_deref()==Some(VERB)
-                    &&read_string(&format!(r"{shell}\{VERB}\command"),None).is_some_and(|command|command_points_to(&command,exe)))
-            })).collect();
+            &&upgrade_value_is_safe(value,exe,folder_class_available)).collect();
     if planned.is_empty(){if migrated{save_backup(backup_path,&backup)?;}return Ok(migrated);}
     let before:Vec<_>=planned.iter().map(|value|read_checked(&value.key,value.name.as_deref())).collect::<io::Result<_>>()?;
     backup.values.extend(before.iter().cloned());
@@ -269,6 +267,35 @@ pub fn upgrade_default(exe:&Path,backup_path:&Path)->io::Result<bool> {
         notify();return Err(error);
     }
     notify();Ok(true)
+}
+
+/// A newer registration can add the generic Folder class when no per-user
+/// handler has claimed any value that the registration would replace.
+fn folder_class_available(exe:&Path)->io::Result<bool>{
+    let expected=planned_values(Integration::Default,exe).into_iter()
+        .filter(|value|folder_class_value(&value.key));
+    for value in expected{
+        let current=read_checked(&value.key,value.name.as_deref())?;
+        let absent=SavedValue{key:value.key.clone(),name:value.name.clone(),kind:None,data:None};
+        if current!=absent{return Ok(false);}
+    }
+    Ok(true)
+}
+
+fn folder_class_value(key:&str)->bool{
+    key==format!(r"{CLASSES}\Folder")||key.starts_with(&format!(r"{CLASSES}\Folder\"))
+}
+
+fn upgrade_value_is_safe(value:&SavedValue,exe:&Path,folder_class_available:bool)->bool{
+    if folder_class_value(&value.key)&&!folder_class_available{return false;}
+    for class in BUILTIN_CLASSES{
+        let shell=format!(r"{CLASSES}\{class}\shell");
+        let canonical=BUILTIN_VERBS.into_iter().any(|verb|value.key==format!(r"{shell}\{verb}")
+            ||value.key.starts_with(&format!(r"{shell}\{verb}\")));
+        if canonical{return read_string(&shell,None).as_deref()==Some(VERB)
+            &&read_string(&format!(r"{shell}\{VERB}\command"),None).is_some_and(|command|command_points_to(&command,exe));}
+    }
+    true
 }
 
 /// Standard folder conversation registered alongside an owned command.
@@ -302,7 +329,7 @@ fn plan(level: Integration, exe: &Path) -> (Vec<(String, Option<&'static str>, S
         values.push((WIN_E_COMMAND.into(),None,win_e_command(Path::new(&exe))));
         values.push((WIN_E_COMMAND.into(),Some("DelegateExecute"),String::new()));
         verb_keys.extend(win_e_keys());
-        for class in BUILTIN_CLASSES {for builtin in BUILTIN_VERBS {
+        for class in ALL_FOLDER_CLASSES {for builtin in BUILTIN_VERBS {
             let verb=format!(r"{CLASSES}\{class}\shell\{builtin}");let command=format!(r"{verb}\command");
             values.push((command.clone(),None,format!("\"{exe}\" --shell-open \"%V\"")));
             values.push((command.clone(),Some("DelegateExecute"),String::new()));
@@ -322,13 +349,13 @@ fn planned_values(level:Integration,exe:&Path)->Vec<SavedValue>{
     if level!=Integration::Off{for class in VERB_CLASSES{for name in VERB_OVERRIDES{
         values.push(SavedValue{key:format!(r"{CLASSES}\{class}\shell\{VERB}"),name:Some(name.into()),kind:None,data:None});
     }}}
-    if level==Integration::Default{for class in BUILTIN_CLASSES{for verb in BUILTIN_VERBS{for name in VERB_OVERRIDES{
+    if level==Integration::Default{for class in ALL_FOLDER_CLASSES{for verb in BUILTIN_VERBS{for name in VERB_OVERRIDES{
         values.push(SavedValue{key:format!(r"{CLASSES}\{class}\shell\{verb}"),name:Some(name.into()),kind:None,data:None});
     }}}}
     values
 }
 #[cfg(test)]
-fn builtin_key(key:&str)->bool{BUILTIN_CLASSES.into_iter().any(|class|BUILTIN_VERBS.into_iter().any(|verb|{
+fn builtin_key(key:&str)->bool{ALL_FOLDER_CLASSES.into_iter().any(|class|BUILTIN_VERBS.into_iter().any(|verb|{
     let root=format!(r"{CLASSES}\{class}\shell\{verb}");key==root||key.starts_with(&format!(r"{root}\"))
 }))}
 fn value_group(value:&SavedValue)->String{
@@ -353,10 +380,10 @@ fn legacy_registered_executable(backup:&Backup)->Option<std::path::PathBuf>{
     // from both complete, backed-up private verbs, including labels and icons.
     // An arbitrary command, partial record or later manager is not ownership.
     let expected=plan(Integration::ContextMenu,&executable).0.into_iter().filter(|(key,_,_)|
-        BUILTIN_CLASSES.into_iter().any(|class|{
+        PREVIOUS_BUILTIN_CLASSES.into_iter().any(|class|{
             let root=format!(r"{CLASSES}\{class}\shell\{VERB}");key==&root||key==&format!(r"{root}\command")
         })).map(|(key,name,text)|string_value(key,name,&text)).collect::<Vec<_>>();
-    let private_handlers_unchanged=BUILTIN_CLASSES.into_iter().all(|class|{
+    let private_handlers_unchanged=PREVIOUS_BUILTIN_CLASSES.into_iter().all(|class|{
         let root=format!(r"{CLASSES}\{class}\shell\{VERB}");
         VERB_OVERRIDES.into_iter().all(|name|read_checked(&root,Some(name)).is_ok_and(|value|value.kind.is_none()))
             &&read_checked(&format!(r"{root}\command"),Some("DelegateExecute"))
@@ -621,21 +648,21 @@ mod tests {
         let (values, keys) = plan(Integration::Default, Path::new(r"C:\Apps\ZSDesk.exe"));
         assert!(values.iter().all(|(k, _, _)| k.starts_with(r"Software\Classes\")));
         assert!(values.iter().any(|(k, n, v)| k.ends_with(r"Directory\shell") && n.is_none() && v == "ZSDesk"));
-        assert!(!values.iter().any(|(k, _, _)| k.contains(r"\Folder\")), "virtual folders stay with Explorer");
+        assert!(values.iter().any(|(k, _, _)| k.contains(r"\Folder\shell\open\command")), "Folder-class opens route through ZSDesk");
         assert!(values.iter().any(|(_, _, v)| v == r#""C:\Apps\ZSDesk.exe" --shell-open "%V""#));
         assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(),keys.len());
-        for class in BUILTIN_CLASSES{for verb in BUILTIN_VERBS{
+        for class in ALL_FOLDER_CLASSES{for verb in BUILTIN_VERBS{
             let command=format!(r"{CLASSES}\{class}\shell\{verb}\command");
             assert!(values.iter().any(|(key,name,value)|key==&command&&name.is_none()&&value==r#""C:\Apps\ZSDesk.exe" --shell-open "%V""#));
             assert!(values.iter().any(|(key,name,value)|key==&command&&*name==Some("DelegateExecute")&&value.is_empty()));
         }}
         let desired=planned_values(Integration::Default,Path::new("z.exe"));
-        assert_eq!(desired.iter().filter(|value|builtin_key(&value.key)&&value.kind.is_none()).count(),BUILTIN_CLASSES.len()*BUILTIN_VERBS.len()*VERB_OVERRIDES.len());
+        assert_eq!(desired.iter().filter(|value|builtin_key(&value.key)&&value.kind.is_none()).count(),ALL_FOLDER_CLASSES.len()*BUILTIN_VERBS.len()*VERB_OVERRIDES.len());
         assert!(values.iter().any(|(key,name,value)|key==&format!(r"{THIS_PC_ROOT}\shell")&&name.is_none()&&value==VERB));
         assert!(values.iter().any(|(key,name,value)|key==&format!(r"{THIS_PC_ROOT}\shell\{VERB}\command")&&name.is_none()&&value==r#""C:\Apps\ZSDesk.exe" --this-pc"#));
         assert!(values.iter().any(|(key,name,value)|key==WIN_E_COMMAND && name.is_none() && value==r#""C:\Apps\ZSDesk.exe" --win-e"#));
         assert!(values.iter().any(|(key,name,value)|key==WIN_E_COMMAND && *name==Some("DelegateExecute") && value.is_empty()));
-        for class in BUILTIN_CLASSES{for verb in [VERB,"open","explore"]{
+        for class in ALL_FOLDER_CLASSES{for verb in [VERB,"open","explore"]{
             let root=format!(r"{CLASSES}\{class}\shell\{verb}");
             for (key,value) in dde_values(&root){
                 assert!(values.iter().any(|(actual,name,text)|actual==&key&&name.is_none()&&text==value));
@@ -718,28 +745,35 @@ mod tests {
             for value in planned_values(Integration::Default,exe).into_iter().filter(|value|builtin_key(&value.key)){
                 assert_eq!(read_checked(&value.key,value.name.as_deref())?,value);
             }
-            assert_eq!(read_checked(folder,None)?,folder_before);
+            assert_ne!(read_checked(folder,None)?,folder_before,"Folder-class opens must be routed through ZSDesk");
             assert!(restore_owned(exe,&backup_path)?);
             assert!(!owns_folder_integration(exe));
+            assert_eq!(read_checked(folder,None)?,folder_before,"restore must reinstate the previous Folder handler");
             assert_eq!(read_checked(owned_root,Some("LegacyDisable"))?,original_private_hidden);
             for value in &original{assert_eq!(read_checked(&value.key,value.name.as_deref())?,*value,"raw original value/type was lost");}
             restore(&backup_path)?;
 
             // A v1 backup predates canonical verbs. Upgrade appends their exact
             // existing handlers and hidden values without replacing old records.
+            let folder_original:Vec<_>=planned_values(Integration::Default,exe).into_iter().filter(|value|folder_class_value(&value.key))
+                .map(|value|read_checked(&value.key,value.name.as_deref())).collect::<io::Result<_>>()?;
+            delete_tree(r"Software\Classes\Folder");
             let (legacy_values,legacy_keys)=plan(Integration::Default,exe);
-            let legacy_values:Vec<_>=legacy_values.into_iter().filter(|(key,_,_)|!builtin_key(key)&&!dde_key(key)).collect();
+            let legacy_values:Vec<_>=legacy_values.into_iter().filter(|(key,_,_)|!builtin_key(key)&&!dde_key(key)&&!folder_class_value(key)).collect();
             let mut legacy=Backup{version:1,..Default::default()};
             for (key,name,_) in &legacy_values{legacy.values.push(read_checked(key,*name)?);}
-            legacy.created_keys=legacy_keys.into_iter().filter(|key|!builtin_key(key)&&!dde_key(key)&&!key_exists(key)).collect();
+            legacy.created_keys=legacy_keys.into_iter().filter(|key|!builtin_key(key)&&!dde_key(key)&&!folder_class_value(key)&&!key_exists(key)).collect();
             save_backup(&backup_path,&legacy)?;
             for (key,name,text) in &legacy_values{write_string(key,*name,text)?;}
             assert!(upgrade_default(exe,&backup_path)?);
+            assert!(owns_folder_integration(exe),"upgrade must add the previously unregistered Folder class");
             let upgraded:Backup=serde_json::from_slice(&std::fs::read(&backup_path)?)?;
             assert_eq!(upgraded.version,2);assert_eq!(&upgraded.values[..legacy.values.len()],legacy.values.as_slice());
-            assert!(original.iter().all(|value|upgraded.values.contains(value)));
+            assert!(upgraded.values.iter().any(|value|folder_class_value(&value.key)),"the Folder class original values must be backed up");
+            assert!(original.iter().filter(|value|!folder_class_value(&value.key)).all(|value|upgraded.values.contains(value)));
             assert!(!upgrade_default(exe,&backup_path)?);
             restore(&backup_path)?;
+            for value in &folder_original{restore_value(value)?;}
             for value in &original{assert_eq!(read_checked(&value.key,value.name.as_deref())?,*value);}
 
             // The original v1 layout had three private verbs and two defaults,
@@ -749,7 +783,7 @@ mod tests {
             let old_exe=output.join("old installed copy").join("ZSDesk.exe");
             std::fs::create_dir_all(old_exe.parent().unwrap())?;std::fs::write(&old_exe,b"owned fixture; never executed")?;
             let old_values:Vec<_>=plan(Integration::Default,&old_exe).0.into_iter().filter(|(key,name,_)|
-                !builtin_key(key)&&!dde_key(key)&&!key.starts_with(WIN_E_ROOT)&&!key.starts_with(THIS_PC_ROOT)
+                !builtin_key(key)&&!dde_key(key)&&!folder_class_value(key)&&!key.starts_with(WIN_E_ROOT)&&!key.starts_with(THIS_PC_ROOT)
                     &&*name!=Some("DelegateExecute")).collect();
             assert_eq!(old_values.len(),11);
             let mut old_backup=Backup{version:1,..Default::default()};

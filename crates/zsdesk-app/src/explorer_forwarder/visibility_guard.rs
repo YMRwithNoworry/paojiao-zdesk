@@ -16,7 +16,7 @@ use windows::{core::{BOOL,PWSTR},Win32::{Foundation::{CloseHandle,COLORREF,FILET
 
 pub(super) const LEASE_MS:u64=8000;
 pub(super) const PREPARE_MS:u64=8000;
-const MAX_LEASES:usize=16;
+pub(super) const MAX_LEASES:usize=16;
 const PROPERTY:windows::core::PCWSTR=windows::core::w!("ZSDesk.ExplorerVisibilityLease.v1");
 const CHANGED_STYLE:u32=WS_EX_LAYERED.0|WS_EX_TOOLWINDOW.0|WS_EX_APPWINDOW.0;
 
@@ -27,9 +27,9 @@ impl Identity {pub fn hwnd(&self)->HWND{HWND(self.window as*mut _)}}
 pub(super) struct Lease {pub id:u64,pub identity:Identity,pub original_style:u32,pub started:u64,pub deadline:u64,pub foreground:bool}
 impl Lease {pub fn live_at(&self,now:u64)->bool{now>=self.started&&now<self.deadline&&self.deadline-self.started<=LEASE_MS}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub(super) enum Event {Prepared(Lease),Hidden(Lease),Restored{lease:u64,reason:String},Closed{lease:u64}}
+pub(super) enum Event {Prepared(Lease),Hidden(Lease),Skipped{window:isize},Deferred{window:isize},Restored{lease:u64,reason:String},Closed{lease:u64}}
 #[derive(Debug,Serialize,Deserialize)]
-enum Control {Enable(bool),Heartbeat,Hide(u64),Restore(u64),Commit(u64),Shutdown}
+enum Control {Enable(bool),Heartbeat,Adopt(isize),Hide(u64),Restore(u64),Commit(u64),Shutdown}
 
 pub(super) fn now()->u64{unsafe{GetTickCount64()}}
 pub(super) fn shift_down()->bool{(unsafe{GetAsyncKeyState(VK_SHIFT.0 as i32)})<0}
@@ -147,6 +147,7 @@ impl Connection {
                         let _=send(&reader_input,&Control::Hide(lease.id));
                     },
                     Event::Hidden(lease)=>{if let Ok(mut known)=recovery.lock(){known.insert(lease.id,lease.clone());}},
+                    Event::Skipped{..}|Event::Deferred{..}=>{},
                     Event::Restored{lease,..}|Event::Closed{lease}=>{if let Ok(mut known)=recovery.lock(){known.remove(lease);}},
                 }
                 if tx.send(event).is_err(){break;}
@@ -160,6 +161,10 @@ impl Connection {
     pub fn pid(&self)->u32{self.child.id()}
     pub fn enable(&self,enabled:bool)->Result<()>{send(&self.input,&Control::Enable(enabled))}
     pub fn heartbeat(&self)->Result<()>{send(&self.input,&Control::Heartbeat)}
+    pub fn adopt_existing(&self,windows:&[HWND])->Result<()>{
+        for window in windows{send(&self.input,&Control::Adopt(window.0 as isize))?;}
+        Ok(())
+    }
     pub fn events(&self)->Vec<Event>{self.events.try_iter().collect()}
     pub fn active(&self,lease:&Lease)->bool{
         lease.live_at(now())&&self.leases.lock().is_ok_and(|known|known.get(&lease.id).is_some_and(|current|
@@ -258,6 +263,13 @@ impl Watcher {
         match command {
             Control::Enable(enabled)=>self.enable(enabled),
             Control::Heartbeat=>self.heartbeat=now(),
+            Control::Adopt(window)=>{
+                if self.entries.len()>=MAX_LEASES{let _=self.emit(Event::Deferred{window});return true;}
+                self.known.retain(|(handle,_,_)|*handle!=window);
+                let before=self.entries.len();
+                self.observe(EVENT_OBJECT_SHOW,HWND(window as*mut _));
+                if self.entries.len()==before{let _=self.emit(Event::Skipped{window});}
+            },
             Control::Hide(id)=>{
                 let Some(entry)=self.entries.get_mut(&id)else{return true;};
                 if entry.hidden||!self.enabled{return true;}

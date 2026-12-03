@@ -1,7 +1,7 @@
 //! Event-driven forwarding of newly created, single-tab Explorer folder windows.
 //! Visibility is leased by a separate, bounded recovery process; Shell COM can
 //! block without leaving the source invisible. Existing windows are untouched.
-use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet,VecDeque},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 use anyhow::{ensure,Context,Result};
 use windows::{core::{Interface,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::{Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_LOCAL_SERVER,COINIT_APARTMENTTHREADED},DataExchange::COPYDATASTRUCT,Variant::VARIANT},UI::{Shell::{IShellWindows,IWebBrowser2,IShellFolderViewDual,Folder2,ShellWindows},WindowsAndMessaging::*}}};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -87,12 +87,12 @@ pub fn owns_integration(profile:&Path)->bool{
     std::path::absolute(profile).ok().zip(std::path::absolute(crate::storage::config_path()).ok()).is_some_and(|(a,b)|same_path(&a,&b))
         && std::env::current_exe().is_ok_and(|exe|integration::owns_folder_integration(&exe))
 }
-fn forwarding_policy(registered:bool,window_open:bool,permanent:bool,temporary:bool)->bool{
-    if registered{permanent}else{window_open&&temporary}
+fn forwarding_policy(registered:bool,window_open:bool,temporary:bool)->bool{
+    registered||window_open&&temporary
 }
 pub(crate) fn enabled(profile:&Path)->bool{
     !crate::edition::DESKTOP_ONLY&&crate::storage::load(profile).is_ok_and(|session|
-        forwarding_policy(owns_integration(profile),find_target(profile).is_some(),session.ui.forward_unhandled_windows,session.ui.forward_while_running))
+        forwarding_policy(owns_integration(profile),find_target(profile).is_some(),session.ui.forward_while_running))
 }
 struct Apartment;
 impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
@@ -187,9 +187,9 @@ const EMPTY_OBSERVATION_MS:u64=600;
 const SELECTED_OBSERVATION_MS:u64=450;
 const SELECTION_STABLE_MS:u64=150;
 const CLOSE_RESERVE_MS:u64=120;
-struct Candidate{lease:Lease,hidden:bool,activation_launched:bool,ready_at:Option<u64>,first:Option<Snapshot>,observed:Option<(Snapshot,u64)>,sent:Option<Snapshot>,launched:bool,committed:bool}
+struct Candidate{lease:Lease,hidden:bool,activation_launched:bool,ready_at:Option<u64>,first:Option<Snapshot>,observed:Option<(Snapshot,u64)>,sent:Option<Snapshot>,committed:bool}
 impl Candidate{
-    fn new(lease:Lease)->Self{Self{lease,hidden:false,activation_launched:false,ready_at:None,first:None,observed:None,sent:None,launched:false,committed:false}}
+    fn new(lease:Lease)->Self{Self{lease,hidden:false,activation_launched:false,ready_at:None,first:None,observed:None,sent:None,committed:false}}
 }
 fn packet(snapshot:&Snapshot)->Result<Vec<u8>>{
     if snapshot.this_pc{Ok(serde_json::to_vec(&(Some(zsdesk_core::model::explorer::ShellLocation::ThisPc),None::<String>))?)}
@@ -202,6 +202,9 @@ fn start_target(profile:&Path,snapshot:&Snapshot)->Result<()>{
     if snapshot.this_pc{command.arg("--this-pc");}else{command.arg(&snapshot.folder);}
     command.creation_flags(0x08000000).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
     Ok(())
+}
+fn take_existing_batch(pending:&mut VecDeque<HWND>,limit:usize)->Vec<HWND>{
+    (0..limit).filter_map(|_|pending.pop_front()).collect()
 }
 fn can_deliver(ready_at:u64,now:u64,has_selection:bool)->bool{has_selection||now.saturating_sub(ready_at)>=SELECTION_SETTLE_MS}
 fn close_due(deadline:u64,now:u64,ready:u64,stable:u64,has_selection:bool)->bool{
@@ -230,7 +233,7 @@ fn activate_from_source(profile:&Path,snapshot:&Snapshot,target:HWND,launched:&m
             &VARIANT::default(),&VARIANT::from(BSTR::from("open")),&VARIANT::from(1i32))}?;*launched=true;
     }Ok(false)
 }
-fn update_candidate(profile:&Path,guard:&Connection,candidate:&mut Candidate,snapshot:&Snapshot)->Result<()>{
+fn update_candidate(profile:&Path,guard:&Connection,candidate:&mut Candidate,snapshot:&Snapshot,target_launch_requested:&mut bool)->Result<()>{
     if !candidate.hidden{
         // Visibility is acquired by the independent reader immediately after
         // creation, before this thread enters any Shell COM call.
@@ -254,7 +257,7 @@ fn update_candidate(profile:&Path,guard:&Connection,candidate:&mut Candidate,sna
     if !can_deliver(ready,stamp,!snapshot.selected.is_empty())||candidate.committed{return Ok(());}
     let Some(target)=find_target(profile)else{
         ensure!(owns_integration(profile),"临时接管已结束，系统窗口保持打开");
-        launch_target_once(&mut candidate.launched,||start_target(profile,snapshot))?;
+        launch_target_once(target_launch_requested,||start_target(profile,snapshot))?;
         return Ok(());
     };
     let bytes=packet(snapshot)?;
@@ -295,15 +298,24 @@ impl Bridge{
         let worker=thread::Builder::new().name("zsdesk-explorer-forwarding".into()).stack_size(512*1024).spawn(move||{
             if unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)}.is_err(){return;}let _apartment=Apartment;
             let mut shell:Option<IShellWindows>=None;let mut guard:Option<Connection>=None;
-            let mut candidates=HashMap::<u64,Candidate>::new();let mut enabled=false;
+            let mut candidates=HashMap::<u64,Candidate>::new();let mut pending_existing=VecDeque::new();let mut target_launch_requested=false;let mut enabled=false;
             let mut refresh=Instant::now()-Duration::from_secs(3);let mut heartbeat=Instant::now();let mut forwarded=0u64;
             while !signal.load(Ordering::Acquire){
                 if refresh.elapsed()>=Duration::from_secs(2){
                     enabled=self::enabled(&profile);
                     refresh=Instant::now();
-                    if !enabled{guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);}
+                    if !enabled{guard.take();shell=None;candidates.clear();pending_existing.clear();write_status(&profile,false,forwarded,None,None);}
                     else if guard.is_none(){
-                        match Connection::spawn().and_then(|connection|{connection.enable(true)?;Ok(connection)}){
+                        pending_existing.clear();
+                        match Connection::spawn().and_then(|connection|{
+                            connection.enable(true)?;
+                            if let Ok(shell)=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}{
+                                if let Ok(existing)=snapshots(&shell){
+                                    pending_existing=existing.views.into_iter().map(|snapshot|snapshot.window).collect();
+                                }
+                            }
+                            Ok(connection)
+                        }){
                             Ok(connection)=>{write_status(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
                             Err(error)=>write_status(&profile,false,forwarded,Some(&format!("{error:#}")),None),
                         }
@@ -311,20 +323,28 @@ impl Bridge{
                 }
                 // A temporary session must not reopen ZSDesk after its last window closes.
                 if enabled&&find_target(&profile).is_none()&&!owns_integration(&profile){
-                    enabled=false;guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);
+                    enabled=false;guard.take();shell=None;candidates.clear();pending_existing.clear();write_status(&profile,false,forwarded,None,None);
                 }
                 if enabled{
+                    if find_target(&profile).is_some()||candidates.is_empty(){target_launch_requested=false;}
                     if guard.as_mut().is_some_and(Connection::exited){guard.take();shell=None;candidates.clear();
-                        write_status(&profile,false,forwarded,Some("窗口可见性守护已退出，系统窗口保持可见"),None);}
+                        pending_existing.clear();write_status(&profile,false,forwarded,Some("窗口可见性守护已退出，系统窗口保持可见"),None);}
                     if let Some(guard)=&guard{
                         if heartbeat.elapsed()>=Duration::from_millis(250){let _=guard.heartbeat();heartbeat=Instant::now();}
                         for event in guard.events(){match event{
                             Event::Prepared(lease)=>{candidates.insert(lease.id,Candidate::new(lease));},
                             Event::Hidden(lease)=>{if let Some(candidate)=candidates.get_mut(&lease.id){candidate.lease=lease;candidate.hidden=true;}},
+                            Event::Skipped{window}=>{pending_existing.retain(|candidate|candidate.0 as isize!=window);},
+                            Event::Deferred{window}=>pending_existing.push_front(HWND(window as*mut _)),
                             Event::Closed{lease}=>{candidates.remove(&lease);forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));},
                             Event::Restored{lease,reason}=>{candidates.remove(&lease);write_status(&profile,true,forwarded,Some(&format!("系统窗口已恢复：{reason}")),Some(guard.pid()));},
                         }}
                         candidates.retain(|_,candidate|if candidate.hidden{guard.active(&candidate.lease)}else{visibility_guard::now().saturating_sub(candidate.lease.started)<visibility_guard::PREPARE_MS});
+                        let available=visibility_guard::MAX_LEASES.saturating_sub(candidates.len());
+                        let batch=take_existing_batch(&mut pending_existing,available);
+                        if guard.adopt_existing(&batch).is_err(){
+                            for window in batch.into_iter().rev(){pending_existing.push_front(window);}
+                        }
                         // There is no idle Shell-window enumeration. WinEvent
                         // notifications create bounded work only for new HWNDs.
                         if !candidates.is_empty(){
@@ -338,7 +358,7 @@ impl Bridge{
                                         if batch.recycle_bins.contains(&candidate.lease.identity.window){cancel.push((*id,"Recycle Bin".to_owned()));continue;}
                                         if batch.multiple.contains(&candidate.lease.identity.window){cancel.push((*id,"多标签系统窗口保持独立".to_owned()));continue;}
                                         if let Some(snapshot)=batch.views.iter().find(|view|view.window.0 as isize==candidate.lease.identity.window){
-                                            if let Err(error)=update_candidate(&profile,guard,candidate,snapshot){cancel.push((*id,format!("{error:#}")));}
+                                            if let Err(error)=update_candidate(&profile,guard,candidate,snapshot,&mut target_launch_requested){cancel.push((*id,format!("{error:#}")));}
                                         }
                                     }
                                     for(id,error)in cancel{guard.restore(id);candidates.remove(&id);write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
@@ -370,12 +390,20 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
 
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]fn existing_windows_are_admitted_in_order_without_exceeding_guard_capacity(){
+        let windows=(1..=20).map(|value|HWND(value as*mut _)).collect::<VecDeque<_>>();
+        let mut pending=windows.clone();let mut handled=Vec::new();
+        for available in [visibility_guard::MAX_LEASES,visibility_guard::MAX_LEASES]{
+            let batch=take_existing_batch(&mut pending,available);handled.extend(batch);
+        }
+        assert!(pending.is_empty());assert_eq!(handled,windows.into_iter().collect::<Vec<_>>());
+    }
     #[test]fn temporary_forwarding_is_opt_in_and_ends_with_the_last_window(){
-        assert!(!forwarding_policy(false,true,true,false));
-        assert!(forwarding_policy(false,true,false,true));
-        assert!(!forwarding_policy(false,false,true,true));
-        assert!(forwarding_policy(true,false,true,false));
-        assert!(!forwarding_policy(true,true,false,true));
+        assert!(forwarding_policy(true,false,false));
+        assert!(forwarding_policy(true,true,false));
+        assert!(forwarding_policy(false,true,true));
+        assert!(!forwarding_policy(false,false,true));
+        assert!(!forwarding_policy(false,true,false));
     }
     #[test]fn late_selection_wait_is_bounded_and_does_not_renew_the_visibility_lease(){
         assert!(!can_deliver(100,249,false));assert!(can_deliver(100,250,false));

@@ -487,7 +487,7 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
         entry(zsdesk_core::i18n::text("不接管系统资源管理器"), "integration-off", true, state.integration == 0),
         entry(zsdesk_core::i18n::text("右键菜单“使用 ZSDesk 打开”"), "integration-context", true, state.integration == 1),
         entry(zsdesk_core::i18n::text("默认打开文件夹、磁盘和此电脑"), "integration-default", true, state.integration == 2),
-        entry(zsdesk_core::i18n::text("接管新出现的系统浏览窗口"), "integration-forward-unhandled", true, if state.integration==2{state.forward_unhandled_windows}else{ui.forward_while_running}),
+        entry(zsdesk_core::i18n::text("接管新出现及已打开的系统浏览窗口"), "integration-forward-unhandled", state.integration!=2, if state.integration==2{true}else{ui.forward_while_running}),
         entry(zsdesk_core::i18n::text("接管文件选择窗口（多标签）"), "integration-file-dialog-takeover", true, ui.file_dialog_takeover),
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("Win+E 打开 ZSDesk（需后台常驻）"), "integration-win-e", true, state.win_e_agent),
@@ -651,6 +651,16 @@ mod tests {
         }
         assert_eq!(integration_entry(&app_menu(AppMenuState::default())), Some((true, false)));
         assert_eq!(integration_entry(&app_menu(AppMenuState { win_e_agent: true, ..Default::default() })), Some((true, true)));
+    }
+    #[test]
+    fn default_folder_integration_always_forwards_system_folder_windows() {
+        let spec=app_menu(AppMenuState{integration:2,forward_unhandled_windows:false,..Default::default()});
+        let settings=spec.items.iter().find_map(|item|match item{
+            MenuItemSpec::Submenu{label,menu,..}if label=="系统集成"=>Some(menu),_=>None
+        }).unwrap();
+        assert!(settings.items.iter().any(|item|matches!(item,
+            MenuItemSpec::Command{enabled:false,checked:true,command:UiCommand::Custom{id,..},..}
+                if id=="integration-forward-unhandled")));
     }
     #[test]
     fn settings_remain_reachable_when_every_command_button_is_hidden() {
