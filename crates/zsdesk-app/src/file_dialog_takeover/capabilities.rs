@@ -78,7 +78,7 @@ fn supported(kind:Option<SelectionKind>,actions:&[Action])->std::result::Result<
 
 /// The original dialog remains the authority for every extra button and
 /// dropdown callback. Never synthesize an IDOK result for those contracts.
-pub(super) fn inspect(dialog:HWND,part:&Parts,automation:Option<&IUIAutomation>)->std::result::Result<bool,Preservation>{
+pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Option<&IUIAutomation>)->std::result::Result<bool,Preservation>{
     let inspected=(||->windows::core::Result<std::result::Result<bool,Preservation>>{
         let primary=unsafe{GetDlgItem(Some(dialog),1)}?;
         let automation=automation.ok_or_else(||windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),"原窗口选择能力不可读取"))?;
@@ -116,7 +116,7 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,automation:Option<&IUIAutomation>)
                 dropdown:is_primary&&primary_dropdown});
         }
         if !actions.iter().any(|action|action.primary){return Ok(Err(Preservation::InspectionUnavailable));}
-        Ok(supported(dialog_kind(dialog,part,Some(automation)),&actions))
+        Ok(supported(Some(kind),&actions))
     })();
     inspected.unwrap_or(Err(Preservation::InspectionUnavailable))
 }
