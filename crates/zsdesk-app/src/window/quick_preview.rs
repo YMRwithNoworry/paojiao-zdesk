@@ -202,6 +202,11 @@ impl QuickPreview {
                 read_text(path).ok().and_then(|text| self.state.text_control(&text).ok()).map(Content::Text)
             } else { None }
         });
+        let content = content.or_else(|| {
+            if !self.is_open() || image_request_cancelled(path) {return None;}
+            image_decode::shell_thumbnail(path, rect.right-rect.left, rect.bottom-rect.top, self.state.colors.get().background)
+                .ok().map(Content::Image)
+        });
         // A handler may dispatch WM_CLOSE or a newer request during Initialize /
         // DoPreview. Do not attach its result to a closed or superseded surface.
         if !self.is_open()||self.state.hwnd.get()!=hwnd||self.state.path.borrow().as_path()!=path||image_request_cancelled(path){

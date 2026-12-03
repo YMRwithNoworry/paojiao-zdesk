@@ -1,7 +1,7 @@
 //! Read-only current-folder endpoint for the official Listary FileAppPlugin API.
 //! The endpoint belongs to its file window and contains no on-disk path cache.
 use super::*;
-use std::{cell::Cell, os::windows::ffi::OsStrExt, path::Path};
+use std::{cell::Cell, os::windows::ffi::{OsStrExt,OsStringExt}, path::Path};
 
 pub(super) const CLASS: PCWSTR = windows::core::w!("ZSDesk.Listary.Folder.v1");
 thread_local! { static WRITING: Cell<bool> = const { Cell::new(false) }; }
@@ -19,6 +19,20 @@ pub(super) fn initialize(owner: HWND) -> windows::core::Result<()> {
     Ok(())
 }
 
+pub(super) fn most_recent_folder(profile:&Path)->Option<PathBuf>{
+    let mut after=None;
+    while let Ok(window)=unsafe{FindWindowExW(None,after,windows::core::w!("ZSDesk.Native.Explorer"),None)}{
+        if window.is_invalid(){break;}
+        after=Some(window);
+        if !unsafe{IsWindowVisible(window)}.as_bool() || !super::tab_transfer::profile_window(window,profile){continue;}
+        let Ok(endpoint)=(unsafe{FindWindowExW(Some(window),None,CLASS,None)})else{continue;};
+        let mut units=vec![0u16;32768];
+        let count=unsafe{GetWindowTextW(endpoint,&mut units)}.max(0) as usize;
+        let path=PathBuf::from(std::ffi::OsString::from_wide(&units[..count]));
+        return path.is_absolute().then_some(path);
+    }
+    None
+}
 fn folder_units(path: Option<&Path>) -> Vec<u16> {
     let Some(path) = path.filter(|path| path.is_absolute()) else { return vec![0] };
     let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();

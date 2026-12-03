@@ -32,7 +32,7 @@ fn paint_navigation_band(cv: &Canvas, layout: &ChromeLayout, top: i32, bottom: i
 }
 
 pub(super) const UI_TEXT: f32 = 12.0;
-const ICON_DIP: i32 = 16;
+use zsdesk_ui::chrome::TAB_ICON_DIP as ICON_DIP;
 
 fn pixel_aligned_icon(rect: RectF) -> RectF {
     RectF::new(rect.x.round(), rect.y.round(), rect.w.round().max(1.0), rect.h.round().max(1.0))
@@ -222,14 +222,15 @@ impl WindowState {
             }
             let icon_size = self.sf(ICON_DIP as f32);
             let icon_rect = RectF::new(r.x + self.sf(12.0), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
-            if self.session.tabs[slot.index].locked&&!slot.show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
+            let show_close = slot.show_close || hovered;
+            if self.session.tabs[slot.index].locked&&!show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
             else if let Some(Some(bitmap)) = icons.get(n) { cv.image(bitmap, pixel_aligned_icon(icon_rect), 1.0); }
             else { cv.glyph(if matches!(self.session.tabs[slot.index].current(),ShellLocation::Search{..}){glyph::SEARCH}else{glyph::FOLDER}, icon_rect, self.sf(14.0), text); }
-            let title_right = if slot.show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
+            let title_right = if show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
             let title = self.session.tabs[slot.index].current().title();
             let title_x = icon_rect.right() + self.sf(8.0);
             cv.text(&title, RectF::new(title_x, r.y, (title_right - title_x).max(0.0), r.h), &self.ui_style().weight(appearance.weight), text);
-            if slot.show_close {
+            if show_close {
                 let close = rf(slot.close);
                 if self.hover == Hit::TabClose(slot.index) { cv.round(close, self.sf(4.0), c(p.hover)); }
                 cv.glyph(if self.session.tabs[slot.index].locked{"\u{E72E}"}else{glyph::CLOSE_SMALL}, close, self.sf(10.0), text);
@@ -538,7 +539,14 @@ impl WindowState {
             if let Some(bytes) = self.view_status.selected_bytes { text.push_str(&format!("  {}", format_size(bytes))); }
         }
         let style = TextStyle::ui(self.sf(UI_TEXT - 0.5));
-        let left = r.x + self.sf(12.0);
+        let mut left = r.x + self.sf(12.0);
+        if let Some((label,[red,green,blue]))=self.selected_color.and_then(file_colors::color) {
+            let size=self.sf(10.0);
+            cv.round(RectF::new(left,r.y+(r.h-size)/2.0,size,size),size/2.0,Color::rgba8(red,green,blue,255));
+            left+=size+self.sf(5.0);
+            text=format!("{}   {text}",zsdesk_core::i18n::text(label));
+        }
+        if let Some(filter)=&self.folder_filter {text.push_str(&format!("    {} {}",zsdesk_core::i18n::text("筛选"),filter.value));}
         let (w, _) = cv.gfx().measure(&text, &style, r.w);
         cv.text(&text, RectF::new(left, r.y, w + 2.0, r.h), &style, c(p.text_secondary));
         if !self.status.is_empty() || self.search_progress.is_some() || folder_progress.is_some() {

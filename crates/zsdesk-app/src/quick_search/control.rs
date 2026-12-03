@@ -109,7 +109,7 @@ pub fn validate_hotkey(value: &str) -> Result<String> {
     Ok(normalized)
 }
 
-pub(super) fn native_hotkey(value:&str)->Result<(windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS,u32)>{
+pub(crate) fn native_hotkey(value:&str)->Result<(windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS,u32)>{
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let normalized=validate_hotkey(value)?;
     let extra=extra_chord(&normalized);

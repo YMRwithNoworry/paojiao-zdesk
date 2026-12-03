@@ -210,7 +210,7 @@ pub fn shell_open_target() -> Option<OsString> {
 
 /// Used before parsing succeeds so malformed background commands never show UI.
 pub fn is_import_cli() -> bool {
-    std::env::args_os().skip(1).any(|arg| arg == "--import-tencent" || arg == "--import-report" || arg == "--apply-import" || arg == "--diagnostics" || arg == "--diagnostics-main" || arg == "--build-info" || arg == "--uninstall-integration" || arg == "--routing-apply"
+    std::env::args_os().skip(1).any(|arg| arg == "--import-tencent" || arg == "--import-report" || arg == "--apply-import" || arg == "--diagnostics" || arg == "--diagnostics-main" || arg == "--build-info" || arg == "--active-folder" || arg == "--uninstall-integration" || arg == "--routing-apply"
         || arg == "--background-stop" || arg == "--background-status" || arg == "--background-enable" || arg == "--background-disable" || arg == "--integration-refresh" || arg=="--integration-enable")
 }
 
@@ -255,6 +255,15 @@ fn edition_arguments(mut args:Vec<OsString>)->Result<Vec<OsString>>{
     Ok(args)
 }
 pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
+    if args.first().is_some_and(|arg|arg=="--active-folder") {
+        let profile=match &args[1..] {
+            []=>crate::storage::config_path(),
+            [option,dir] if option=="--profile-dir" && PathBuf::from(dir).is_absolute()=>PathBuf::from(dir).join("explorer-session.json"),
+            _=>bail!("Usage: ZSDesk --active-folder [--profile-dir DIRECTORY]"),
+        };
+        if let Some(path)=crate::window::active_folder(&profile){println!("{}",path.display());}
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| arg == "--build-info") {
         if args.len() != 1 { bail!("--build-info 不能与其他参数混用"); }
         println!("{}", serde_json::json!({"product":"ZSDesk", "version":env!("CARGO_PKG_VERSION"),

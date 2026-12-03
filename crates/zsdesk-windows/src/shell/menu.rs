@@ -34,6 +34,7 @@ use windows::{
 };
 
 /// First and last command identifiers reserved for Shell items.
+pub const SELECTION_PENDING:windows::core::HRESULT=windows::core::HRESULT(0x8000000au32 as i32);
 pub const SHELL_FIRST: u32 = 1;
 pub const SHELL_LAST: u32 = 0x6FFF;
 /// Application items appended to a Shell menu should use ids from here.
@@ -740,6 +741,20 @@ impl ShellMenu {
 
     fn track_standalone(&self, owner: HWND, point: POINT, pidls: &[Vec<u8>], folder: Option<&IShellItem>, background: bool, browser:Option<&IExplorerBrowser>,
             application_count: usize, intercept: MenuInterceptions, before: &mut dyn FnMut() -> Result<()>) -> Result<MenuOutcome> {
+        let extra = super::selection_extras::ExtraCommands::attach(self, pidls, application_count, background)?;
+        let result = self.track_populated(owner,point,pidls,folder,background,browser,
+            application_count + extra.count(),intercept,before)?;
+        if let MenuOutcome::Application(id) = result {
+            if extra.handles(id) {
+                before()?;
+                extra.execute(owner,id,pidls)?;
+                return Ok(MenuOutcome::ShellInvoked);
+            }
+        }
+        Ok(result)
+    }
+    fn track_populated(&self, owner: HWND, point: POINT, pidls: &[Vec<u8>], folder: Option<&IShellItem>, background: bool, browser:Option<&IExplorerBrowser>,
+            application_count: usize, intercept: MenuInterceptions, before: &mut dyn FnMut() -> Result<()>) -> Result<MenuOutcome> {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let applications = application_ids(application_count)?;
         let options=context_menu_options();
@@ -857,6 +872,34 @@ impl ShellMenu {
     /// Canonical verb ("open", "rename", "delete", "NewFolder" …) for a Shell id.
     pub fn verb(&self, id: u32) -> Option<String> {
         canonical_verb(&self.menu, id)
+    }
+
+    /// Promote the provider's existing folder template without replacing its
+    /// command ID, working directory, collision handling or create callback.
+    pub fn expose_new_folder(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW,MF_STRING};
+        if !self.background || self.recycle_bin || !common_command_visible(&context_menu_options(),"newfolder","新建文件夹"){return;}
+        for i in 0..unsafe{GetMenuItemCount(Some(self.hmenu))}.max(0){
+            let mut text=[0u16;128];
+            let n=unsafe{GetMenuStringW(self.hmenu,i as u32,Some(&mut text),MF_BYPOSITION)}.max(0) as usize;
+            let label=String::from_utf16_lossy(&text[..n]).replace('&',"").to_lowercase();
+            let label=label.split(['(','\t']).next().unwrap_or("").trim();
+            if matches!(label,"新建文件夹"|"new folder"){return;}
+            if !matches!(label,"新建"|"新增"|"new"){continue;}
+            let sub=unsafe{GetSubMenu(self.hmenu,i)};
+            if sub.is_invalid(){continue;}
+            self.init_popup(sub,i);
+            for child in 0..unsafe{GetMenuItemCount(Some(sub))}.max(0){
+                let id=unsafe{GetMenuItemID(sub,child)};
+                if self.verb(id).is_some_and(|v|v.eq_ignore_ascii_case("newfolder")){
+                    let state=unsafe{GetMenuState(sub,child as u32,MF_BYPOSITION)};
+                    if state & (MF_GRAYED.0|MF_DISABLED.0) != 0{return;}
+                    let label:Vec<_>=zsdesk_core::i18n::text("新建文件夹").encode_utf16().chain(Some(0)).collect();
+                    unsafe{let _=InsertMenuW(self.hmenu,i as u32,MF_BYPOSITION|MF_STRING,id as usize,PCWSTR(label.as_ptr()));}
+                    return;
+                }
+            }
+        }
     }
 
     /// Finds the submenu that contains `verb` (used to extract "新建").
@@ -1053,18 +1096,23 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     if msg==WM_CONTEXTMENU{
         let source=HWND(wp.0 as*mut _);
         if control_owns_context_menu(hwnd,source){return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
-        let target=match menu_target::prepare(hwnd,source,lp){Ok(target)=>target,Err(error)=>{report_failure(hwnd,error.code());return LRESULT(0);}};
+        let target=match menu_target::prepare(hwnd,source,lp){
+            Ok(target)=>target,
+            Err(error)=>{diagnostic("native-hit-fallback",error.code());return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
+        };
         if target==ViewMenuTarget::NativeControl{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
-        let target=if target==ViewMenuTarget::Unresolved{
-            if state.view.cast::<IFolderView2>().and_then(|view|unsafe{view.ItemCount(SVGIO_SELECTION)}).is_ok_and(|count|count==0){ViewMenuTarget::Background}
-            else{report_failure(hwnd,windows::core::HRESULT(0x8000000au32 as i32));return LRESULT(0);}
-        }else{target};
+        if target==ViewMenuTarget::Unresolved{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
         if let Some(delegate)=VIEW_MENU_DELEGATE.with(Cell::get){
             let view=state.view.clone();
             diagnostic("main-context-delegate",windows::core::HRESULT(0));
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||delegate(hwnd,&view,source,lp,target)))
                 .unwrap_or_else(|_|Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000ffffu32 as i32))));
-            if let Err(error)=result{report_failure(hwnd,error.code());}
+            if let Err(error)=result{
+                if error.code()==SELECTION_PENDING {
+                    return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
+                }
+                report_failure(hwnd,error.code());
+            }
             return LRESULT(0);
         }
     }

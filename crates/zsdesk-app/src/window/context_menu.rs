@@ -203,6 +203,11 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
         })
     }else{false};
     if repeated{return Ok(());}
+    // An item request may precede publication of the new Shell selection. Never
+    // open a background menu for an item just because the live view is still empty.
+    if !new && !catalog && !background_click && !keyboard && pidls.is_empty(){
+        return Err(Error::from_hresult(menu::SELECTION_PENDING));
+    }
     close(owner);let foreground=unsafe{GetForegroundWindow()};let generation=generation(owner).unwrap();
     // A newly materialized DefView can asynchronously clear its highlight.
     // Restore its visual selection only while the same source has had no input

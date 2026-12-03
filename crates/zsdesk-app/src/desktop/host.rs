@@ -1594,6 +1594,14 @@ impl DesktopHost {
         let win = &mut self.fences[index];
         let path_changed = win.notify_path.as_ref() != Some(&path);
         if path_changed{win.advance_operation_epoch();}
+        // A Shell notification can arrive while a provider is replacing its
+        // directory listing. Keep the last complete snapshot through one retry.
+        if result.is_err() && !path_changed && !win.entries.is_empty() && !win.retry_folder_refresh {
+            win.retry_folder_refresh=true;
+            unsafe{SetTimer(Some(win.hwnd),TIMER_FOLDER,200,None);}
+            return;
+        }
+        win.retry_folder_refresh=false;
         let focused_key = win.focus.and_then(|i| win.entries.get(i)).map(|e| e.key.clone());
         let anchor_key = win.anchor.and_then(|i| win.entries.get(i)).map(|e| e.key.clone());
         let (entries, message) = match result {
@@ -1938,7 +1946,6 @@ impl DesktopHost {
             FenceHit::Item(i) => {
                 if double { return After::Open { fence: id, index: i, explorer: ctrl }; }
                 let key = win.entries[i].key.clone();
-                let deselect_on_release = !ctrl && !shift && win.toggles_on_plain_click(&key);
                 if shift {
                     let anchor = win.anchor.unwrap_or(i);
                     let (a, b) = (anchor.min(i), anchor.max(i));
@@ -1952,7 +1959,7 @@ impl DesktopHost {
                     win.anchor = Some(i);
                 }
                 win.focus = Some(i);
-                win.interaction = Some(Interaction::Press { key:win.entries[i].key.clone(), cursor: point, deselect_on_release });
+                win.interaction = Some(Interaction::Press { key:win.entries[i].key.clone(), cursor: point });
                 unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(win.hwnd); }
             }
             FenceHit::Empty => {
@@ -2002,17 +2009,10 @@ impl DesktopHost {
                 }
                 self.schedule_save();
             }
-            Some(Interaction::Press { key, deselect_on_release, .. }) => {
+            Some(Interaction::Press { key, .. }) => {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                if !ctrl && !shift && win.entries.iter().any(|entry|entry.key==key) {
-                    if deselect_on_release && self.config.fence(id).is_some_and(|f| {
-                        matches!(win.geometry(f).hit(point.x,point.y,win.dpi,f.locked,win.collapsed(f)),FenceHit::Item(i)
-                            if win.entries.get(i).is_some_and(|entry|entry.key==key))
-                    }) {
-                        win.change_selection(SelectionChange::Clear);
-                    } else { win.selection = HashSet::from([key]); }
-                }
+                if !ctrl && !shift { win.finish_plain_click(key); }
             }
             _ => {}
         }
@@ -3199,12 +3199,24 @@ mod shortcut_tests {
         assert_eq!(p.monitor,"secondary");assert_eq!((p.x,p.y),(300,300));
     }
     #[test]
-    fn repeated_click_can_clear_a_single_fence_selection_without_changing_a_drag_group() {
+    fn plain_click_keeps_selected_identity_on_release_or_refresh() {
         let mut win=keyboard_selection();
-        win.selection=HashSet::from(["A".to_owned()]);
-        assert!(win.toggles_on_plain_click("A") && !win.toggles_on_plain_click("B"));
-        win.selection.insert("B".to_owned());
-        assert!(!win.toggles_on_plain_click("A"));
+        win.finish_plain_click("A".into());
+        win.finish_plain_click("A".into());
+        assert_eq!(selected_focus_index(&win),Some(0));
+        win.entries.reverse();
+        win.finish_plain_click("A".into());
+        assert_eq!(win.focus,Some(1));
+        assert_eq!(win.selection,HashSet::from(["A".to_owned()]));
+        win.finish_plain_click("B".into());
+        assert_eq!(win.selection,HashSet::from(["B".to_owned()]));
+        win.finish_plain_click("removed".into());
+        assert_eq!(win.selection,HashSet::from(["B".to_owned()]));
+    }
+    #[test]
+    fn clearing_fence_selection_clears_focus_and_anchor() {
+        let mut win=keyboard_selection();
+        win.selection=HashSet::from(["A".to_owned(),"B".to_owned()]);
         win.focus=Some(1); win.anchor=Some(0); win.change_selection(SelectionChange::Clear);
         assert!(win.selection.is_empty() && win.focus.is_none() && win.anchor.is_none());
     }

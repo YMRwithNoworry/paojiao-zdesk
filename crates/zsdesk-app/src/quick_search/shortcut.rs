@@ -36,6 +36,7 @@ pub(super) fn dialog_active() -> bool {
 
 struct Dialog<'a> {
     profile: &'a Path,
+    local_label: Option<&'a str>,
     initial: String,
     enabled: bool,
     recording: Cell<bool>,
@@ -72,11 +73,20 @@ fn mode(hwnd: HWND, dialog: &Dialog, recording: bool) {
 
 pub(crate) fn edit(owner: HWND, profile: &Path) -> Result<Option<String>> {
     let current = control::load(profile)?.preferences;
+    dialog(owner, profile, current.hotkey, current.enabled, None)
+}
+
+pub(crate) fn edit_local(owner: HWND, profile: &Path, initial: String, caption: &str) -> Result<Option<String>> {
+    dialog(owner,profile,initial,false,Some(caption))
+}
+
+fn dialog(owner: HWND, profile:&Path, initial:String, enabled:bool, local_label:Option<&str>) -> Result<Option<String>> {
     let dark = zsdesk_windows::theme::menus_dark() && !zsdesk_windows::theme::high_contrast();
     let state = Dialog {
         profile,
-        initial: current.hotkey,
-        enabled: current.enabled,
+        initial,
+        enabled,
+        local_label,
         recording: Cell::new(true),
         result: RefCell::new(None),
         pending: RefCell::new(None),
@@ -237,6 +247,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 zsdesk_windows::theme::theme_control(c, state.dark);
             }
         }
+        if let Some(caption)=state.local_label {
+            unsafe {
+                let _=SetWindowTextW(hwnd,PCWSTR(wide(tr("文件窗口快捷键")).as_ptr()));
+                if let Ok(check)=GetDlgItem(Some(hwnd),ENABLED){let _=ShowWindow(check,SW_HIDE);}
+            }
+            label(hwnd,221,caption);
+        }
         label(hwnd, FIELD, &state.initial);
         if let Ok(edit) = unsafe { GetDlgItem(Some(hwnd), FIELD) } {
             unsafe {
@@ -268,6 +285,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_COMMAND => match (wp.0 & 0xffff) as i32 {
             1 => {
                 if state.pending.borrow().is_some() {
+                    return 1;
+                }
+                if state.local_label.is_some() {
+                    let mut value=[0u16;129];
+                    let len=unsafe{GetDlgItemTextW(hwnd,FIELD,&mut value)} as usize;
+                    match control::validate_hotkey(&String::from_utf16_lossy(&value[..len])) {
+                        Ok(value)=>{state.result.replace(Some(value));unsafe{let _=EndDialog(hwnd,1);}},
+                        Err(error)=>label(hwnd,HINT,&error.to_string()),
+                    }
                     return 1;
                 }
                 match save(hwnd, state) {

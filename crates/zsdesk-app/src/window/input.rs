@@ -39,6 +39,27 @@ impl WindowState {
 
     pub(super) unsafe fn action(&mut self, id: usize, _value: isize) {
         match id {
+            ACTION_PICKER_TREE if self.picker.is_some() && self.session.ui.show_tree && self.tree.is_none() => {
+                self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
+                self.relayout();self.theme_children();self.position_children();self.invalidate();
+            }
+            ACTION_EMPTY_BIN if self.browser_role==BrowserRole::RecycleBin && self.pending.is_none()
+                && self.navigation_epoch==_value as u64 && self.browser.as_ref().is_some_and(|b|{
+                    use windows::{core::Interface, Win32::UI::Shell::{IFolderView2,SVGIO_ALLVIEW}};
+                    unsafe{b.current_view().and_then(|v|v.cast::<IFolderView2>()).and_then(|v|v.ItemCount(SVGIO_ALLVIEW))}.is_ok_and(|n|n==0)
+                }) => {
+                context_menu::close(self.hwnd);
+                match self.reset_browser_host(){
+                    Ok(())=>{self.release_idle_graphics();unsafe{self.navigate_current();}},
+                    Err(error)=>self.show_message(error.to_string()),
+                }
+            }
+            ACTION_FOLDER_FILTER => self.edit_folder_filter(),
+            ACTION_PICKER_JUMP if self.picker.is_some() => {
+                if let Some(path)=super::listary::most_recent_folder(&self.config_path){
+                    unsafe{self.navigate_to(ShellLocation::Path(path));}
+                }else{self.show_message(zsdesk_core::i18n::text("没有已打开的文件夹可供跳转").into());}
+            }
             ACTION_COMMIT_ADDRESS => unsafe { self.commit_address() },
             ACTION_CANCEL_ADDRESS => { self.end_address_edit(); self.focus_view(); }
             ACTION_END_ADDRESS_EDIT => if unsafe { GetFocus() } != self.address_edit { self.end_address_edit(); },
@@ -146,7 +167,7 @@ impl WindowState {
     fn row_of(&self, hit: Hit) -> Option<LayoutRect> {
         Some(match hit {
             Hit::ColumnDivider(i)=>self.column_divider(i),
-            Hit::None | Hit::Splitter | Hit::PaneSplitter | Hit::TabSplitter | Hit::BookmarkSplitter => return None,
+            Hit::None | Hit::Splitter | Hit::PaneSplitter | Hit::TabSplitter | Hit::BookmarkSplitter | Hit::PreviewSplitter => return None,
             Hit::TabScrollbar=>self.layout.tab_panel,
             Hit::PaneHeader(index)=>self.layout.pane_headers[index],
             Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab if self.layout.vertical_tabs=>self.layout.tab_panel,
@@ -206,7 +227,7 @@ impl WindowState {
                 }
             }
             Hit::Command(id) => (id.tooltip().into(), self.layout.command_rect(id).unwrap_or_default()),
-            Hit::BookmarkOverflow=>(zsdesk_core::i18n::text("收藏夹").into(),self.layout.bookmark_overflow),
+            Hit::BookmarkOverflow=>(zsdesk_core::i18n::text("Ctrl+D 收藏当前目录，也可拖入文件夹").into(),self.layout.bookmark_overflow),
             Hit::Bookmark(i) => (self.bookmark_index(i).and_then(|index|self.session.bookmarks.get(index)).map(|b|if b.is_folder{if self.session.ui.bookmark_display==zsdesk_core::model::explorer::BookmarkDisplay::Categories{b.display_name.clone()}else{zsdesk_core::tr_format!("{}：点击展开或折叠，拖入项目可分类", b.display_name)}}else{b.target.address()}).unwrap_or_default(), self.layout.bookmarks.get(i).copied().unwrap_or_default()),
             Hit::StatusDetails => (zsdesk_core::i18n::text("在窗口中显示每一项的相关信息 (Ctrl+Shift+6)").into(), self.layout.status_details),
             Hit::StatusTiles => (zsdesk_core::i18n::text("使用大缩略图显示项 (Ctrl+Shift+2)").into(), self.layout.status_tiles),
@@ -231,6 +252,14 @@ impl WindowState {
             let x=unsafe{GetSystemMetricsForDpi(SM_CXDRAG,self.dpi)}.max(1);let y=unsafe{GetSystemMetricsForDpi(SM_CYDRAG,self.dpi)}.max(1);
             if (p.x-drag.start.x).abs()>x||(p.y-drag.start.y).abs()>y{drag.moved=true;}
             drag.point=p;self.bookmark_drag=Some(drag);self.set_hover(self.chrome_hit(p.x,p.y),None);self.invalidate_rect(self.layout.bookmarks_row);return;
+        }
+        if let Some((start, initial)) = self.preview_resize {
+            let pixels = i64::from(initial + start - p.x);
+            self.session.ui.preview_width = Some((pixels * 96 / i64::from(self.interface_dpi())).clamp(120,1600) as i32);
+            self.relayout();
+            self.position_children();
+            self.invalidate();
+            return;
         }
         if let Some((start_x,start_width))=self.bookmark_resize {
             let width=(start_width+start_x-p.x).max(self.s(120));
@@ -306,6 +335,12 @@ impl WindowState {
                 self.tab_drag = Some(TabDrag { index: self.session.active_tab, start: p, moved: false });
                 unsafe { SetCapture(self.hwnd); }
             }
+            Hit::PreviewSplitter => {
+                if let Some(rect) = self.preview_rect {
+                    self.preview_resize = Some((p.x, rect.width));
+                    unsafe { SetCapture(self.hwnd); }
+                }
+            }
             Hit::BookmarkSplitter=>{self.bookmark_resize=Some((p.x,self.layout.bookmarks_row.width));unsafe{SetCapture(self.hwnd);}},
             Hit::Splitter => { self.splitter_drag = Some((p.x, self.layout.tree.width)); unsafe { SetCapture(self.hwnd); } }
             Hit::PaneSplitter => {self.pane_splitter_drag=Some((p.x,self.session.ui.pane_ratio));unsafe{SetCapture(self.hwnd);}},
@@ -325,6 +360,13 @@ impl WindowState {
         if self.side_tabs_mouse_up(had_capture){return;}
         if let Some(drag)=self.bookmark_drag.take(){
             if drag.moved{if had_capture{let _=unsafe{ReleaseCapture()};}self.finish_bookmark_drag(drag.id,p);self.invalidate_rect(self.layout.bookmarks_row);return;}
+        }
+        if self.preview_resize.take().is_some() {
+            if had_capture {let _=unsafe{ReleaseCapture()};}
+            let width=self.session.ui.preview_width;
+            if let Err(error)=storage::update_shared_ui(&self.config_path,|ui|ui.preview_width=width){self.show_message(error.to_string());}
+            self.invalidate();
+            return;
         }
         if self.bookmark_resize.take().is_some(){if had_capture{let _=unsafe{ReleaseCapture()};}self.save();self.invalidate();return;}
         if self.pane_splitter_drag.take().is_some() {if had_capture{let _=unsafe{ReleaseCapture()};}self.save();self.invalidate();return;}
@@ -901,6 +943,14 @@ impl WindowState {
             Some("bookmark") => self.add_current_bookmark(),
             Some("folder-options") => open_folder_options(),
             Some(id) if menus::apply_interface_setting(&mut self.session.ui.clone(), id) => self.apply_interface_choice(id),
+            Some("file-colors")=>{if let Err(error)=self.colors_menu(){self.show_message(error.to_string());}},
+            Some("folder-filter")=>self.edit_folder_filter(),
+            Some("quick-access-remove")=>{
+                if let Err(error)=self.remove_quick_access(){self.show_message(error.to_string());}
+            }
+            Some("local-keys") => {
+                if let Err(error)=self.edit_local_shortcuts(){self.show_message(error.to_string());}
+            }
             Some("shortcuts") => {
                 let text = shortcut_help_text();
                 if let Err(error)=crate::utility_panel::shortcuts(self.hwnd,&self.config_path,text){self.show_message(zsdesk_core::tr_format!("无法打开快捷键窗口：{error:#}", error=error));}
@@ -1075,7 +1125,9 @@ impl WindowState {
         }
         let Ok(exe) = std::env::current_exe() else { return };
         let backup = self.config_path.with_file_name("takeover-backup.json");
-        match integration::apply(level, &exe, &backup) {
+        let result=if level==Integration::Default{integration::apply_confirmed_default(&exe,&backup)}
+            else{integration::apply(level,&exe,&backup)};
+        match result {
             Ok(()) => {
                 let message=match level {
                 Integration::Off => zsdesk_core::i18n::text("已恢复接管前的文件夹设置").into(),
@@ -1085,7 +1137,7 @@ impl WindowState {
                 if let Err(error)=crate::routing_control::configure(&self.config_path,level==Integration::Default,self.hwnd){self.show_message(zsdesk_core::tr_format!("文件夹设置已保存；文件位置转发未更新：{error}", error=error));}
                 if let Err(error)=crate::quick_search::start_if_enabled(&self.config_path){self.show_message(zsdesk_core::tr_format!("后台接管未启动：{error}", error=error));}
             },
-            Err(error) => self.show_message(zsdesk_core::tr_format!("系统集成失败，已回滚：{error}", error=error)),
+            Err(error) => self.show_message(zsdesk_core::tr_format!("系统集成未完成：{error}", error=error)),
         }
     }
 

@@ -205,6 +205,11 @@ pub(crate) fn validate_paths(paths:&[PathBuf],multiple:bool,kind:SelectionKind)-
 }
 pub(super) fn pre_translate(slot:&Slot,message:&MSG)->bool{
     if message.message!=WM_KEYDOWN{return false;}
+    if message.wParam.0 == VK_G.0 as usize && unsafe {GetKeyState(VK_CONTROL.0 as i32)}<0
+        && unsafe {GetKeyState(VK_SHIFT.0 as i32)}>=0 && unsafe{GetKeyState(VK_MENU.0 as i32)}>=0 {
+        let owner=slot.try_borrow().ok().and_then(|s|s.as_ref().filter(|s|s.picker.is_some()).map(|s|s.hwnd));
+        if let Some(owner)=owner{post(owner,WM_ACTION,super::ACTION_PICKER_JUMP,0);return true;}
+    }
     let Ok(slot)=slot.try_borrow()else{return false;};let Some(state)=slot.as_ref()else{return false;};let Some(picker)=&state.picker else{return false;};
     if message.wParam.0==VK_RETURN.0 as usize&&message.hwnd==picker.name{post(state.hwnd,WM_COMMAND,ACCEPT,0);return true;}
     if message.wParam.0==VK_RETURN.0 as usize&&[picker.accept,picker.cancel,picker.original].contains(&message.hwnd){

@@ -238,13 +238,18 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         Ok(true)=>{if !crate::window::picker::native_reply(window,token,NativeReply::MobileUpload){session.close_picker();continue;}}
                         Ok(false)=>{}
                     }
+                    let before=unsafe{GetForegroundWindow()};
+                    let mut previous_pid=0;
+                    unsafe{GetWindowThreadProcessId(before,Some(&mut previous_pid));}
                     let result=if let Some(early)=&session.early{early.bind(window)}else{guard::Guard::hide(session.source.clone(),window,token).map(|guard|session.guard=Some(guard))};
                     if let Err(error)=result{last_error=Some(error.to_string());session.close_picker();}
                     else {
                         let foreground=unsafe {GetForegroundWindow()};
                         let mut pid=0;
                         unsafe {GetWindowThreadProcessId(foreground,Some(&mut pid));}
-                        if pid==session.source.pid || foreground.0.is_null() {
+                        let shell=unsafe{GetShellWindow()};
+                        let released_to_desktop=previous_pid==session.source.pid && (!shell.is_invalid() && foreground==shell);
+                        if pid==session.source.pid || released_to_desktop || foreground.0.is_null() {
                             let _=unsafe {SetForegroundWindow(HWND(window as *mut _))};
                         }
                     }
@@ -333,10 +338,8 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     // controls before applying FOS_PICKFOLDERS. Keep the native
                     // window masked while its complete contract settles.
                     if !contracts.entry(token).or_default().observe(contract,Instant::now()){index+=1;continue;}
-                    if let Err(reason)=capabilities::inspect(dialog,&part,automation.as_ref()){
-                        contracts.remove(&token);drop(preparing.remove(index));
-                        preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;
-                    }
+                    // The same HWND and filename control were inspected above. Ready
+                    // revalidates their live capabilities before binding the replacement.
                     contracts.remove(&token);let early=preparing.remove(index);let(types,filter)=types(part.types);
                     let initial_name=if kind.folders(){String::new()}else{text(part.name).filter(|name|!name.contains(['*','?'])).unwrap_or_default()};
                     let owner=unsafe {GetWindow(dialog,GW_OWNER)}.ok().and_then(|window|{

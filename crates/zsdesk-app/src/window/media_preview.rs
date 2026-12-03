@@ -88,7 +88,11 @@ impl State{
         let rect=self.bounds();let height=(rect.bottom-self.footer_height()).max(1);
         let _=unsafe{MoveWindow(self.video.get(),0,0,rect.right.max(1),height,true)};
         if let Some(engine)=self.engine().and_then(|engine|engine.cast::<IMFMediaEngineEx>().ok()){
-            let(mut native_width,mut native_height)=(0,0);let _=unsafe{engine.GetNativeVideoSize(Some(&mut native_width),Some(&mut native_height))};
+            let (mut native_width, mut native_height) = (0, 0);
+            if unsafe { engine.GetVideoAspectRatio(Some(&mut native_width), Some(&mut native_height)) }.is_err()
+                || native_width == 0 || native_height == 0 {
+                let _ = unsafe { engine.GetNativeVideoSize(Some(&mut native_width), Some(&mut native_height)) };
+            }
             let output=video_rect(rect.right.max(1),height,native_width,native_height);let border=MFARGB{rgbBlue:0,rgbGreen:0,rgbRed:0,rgbAlpha:255};
             let _=unsafe{engine.UpdateVideoStream(None,Some(&output),Some(&border))};
         }
@@ -99,6 +103,8 @@ impl State{
             let code=error.as_ref().and_then(|error|unsafe{error.GetExtendedErrorCode()}.err()).map(|error|error.code());
             *self.notice.borrow_mut()=playback_error(code);
             self.ready.set(false);let _=unsafe{ShowWindow(self.video.get(),SW_HIDE)};
+        }else if event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32 || event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32 {
+            self.layout();
         }else if event==MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32||event==MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32{
             self.ready.set(true);self.notice.borrow_mut().clear();let _=unsafe{ShowWindow(self.video.get(),SW_SHOWNOACTIVATE)};self.layout();
         }

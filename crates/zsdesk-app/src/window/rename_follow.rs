@@ -56,8 +56,75 @@ impl Watch {
     }
 }
 
+// The Shell label editor retains keyboard editing and IME handling. Own only
+// its first unmodified pointer selection so activation cannot reset the caret.
+fn install_pointer_selection(editor: HWND) {
+    use windows::Win32::UI::Shell::{GetWindowSubclass, SetWindowSubclass};
+    let mut class = [0u16; 16];
+    let len = unsafe { GetClassNameW(editor, &mut class) };
+    if !String::from_utf16_lossy(&class[..len.max(0) as usize]).eq_ignore_ascii_case("Edit") {return;}
+    let mut data = 0;
+    if !unsafe { GetWindowSubclass(editor, Some(rename_pointer), TIMER, Some(&mut data)) }.as_bool() {
+        unsafe { let _ = SetWindowSubclass(editor, Some(rename_pointer), TIMER, 0); }
+    }
+}
+
+unsafe extern "system" fn rename_pointer(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize) -> LRESULT {
+    use windows::Win32::UI::{Controls::{EM_CHARFROMPOS, EM_SETSEL, EM_SCROLLCARET},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}};
+    const DONE: usize = usize::MAX;
+    if data == 0 && (message==WM_LBUTTONDBLCLK || message==WM_LBUTTONDOWN && wp.0 & 12 != 0) {
+        unsafe {let _=SetWindowSubclass(hwnd,Some(rename_pointer),id,DONE);}
+        return unsafe{DefSubclassProc(hwnd,message,wp,lp)};
+    }
+    let character = || {
+        let mut bounds=RECT::default();
+        let length=unsafe{GetWindowTextLengthW(hwnd)}.max(0) as usize;
+        if unsafe{GetClientRect(hwnd,&mut bounds)}.is_err(){return 0;}
+        let x=x_lparam(lp.0);
+        if x<0{return 0;}
+        if x>=bounds.right{return length;}
+        let y=y_lparam(lp.0).clamp(0,(bounds.bottom-1).max(0));
+        let point=LPARAM(((x as u16 as usize)|((y as u16 as usize)<<16))as isize);
+        let result = unsafe { SendMessageW(hwnd, EM_CHARFROMPOS, None, Some(point)) }.0;
+        (result as usize & 0xffff).min(length)
+    };
+    if data == 0 && message == WM_LBUTTONDOWN && wp.0 & 12 == 0 {
+        if unsafe{GetFocus()}!=hwnd {let _=unsafe{SetFocus(Some(hwnd))};}
+        let anchor = character();
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(rename_pointer), id, anchor + 1);
+            SetCapture(hwnd);
+            SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(anchor)), Some(LPARAM(anchor as isize)));
+        }
+        return LRESULT(0);
+    }
+    if data != 0 && data != DONE && matches!(message, WM_MOUSEMOVE | WM_LBUTTONUP) {
+        let end = character();
+        unsafe {
+            SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(data - 1)), Some(LPARAM(end as isize)));
+            SendMessageW(hwnd, EM_SCROLLCARET, None, None);
+            if message == WM_LBUTTONUP {
+                let _ = SetWindowSubclass(hwnd, Some(rename_pointer), id, DONE);
+                if GetCapture() == hwnd {let _ = ReleaseCapture();}
+            }
+        }
+        return LRESULT(0);
+    }
+    if data != 0 && data != DONE && message == WM_CAPTURECHANGED {
+        unsafe { let _ = SetWindowSubclass(hwnd, Some(rename_pointer), id, DONE); }
+    }
+    if message == WM_NCDESTROY {
+        unsafe { let _ = RemoveWindowSubclass(hwnd, Some(rename_pointer), id); }
+    }
+    unsafe { DefSubclassProc(hwnd, message, wp, lp) }
+}
+
 impl WindowState {
     pub(super) fn observe_rename_input(&mut self, focus: HWND, target: HWND, message: u32) {
+        if message==WM_LBUTTONDOWN && self.file_view_for_input(target).is_some() && text_input_window(target){
+            install_pointer_selection(target);
+        }
         if let Some(watch) = &self.rename_follow {
             if focus == watch.editor && target == watch.editor && !matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) { return; }
             // A deliberate scroll or new selection takes precedence over a late sort.
@@ -74,6 +141,7 @@ impl WindowState {
     }
 
     pub(super) fn watch_inline_rename(&mut self, editor: HWND) {
+        install_pointer_selection(editor);
         if self.background_pane || self.rename_follow.as_ref().is_some_and(|w| w.editor == editor && w.ended.is_none()) { return; }
         let Some(browser) = &self.browser else { return };
         let selected = browser.selection_paths_limit(2);

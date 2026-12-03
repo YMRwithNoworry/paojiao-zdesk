@@ -14,6 +14,7 @@ pub const COMMAND_H: i32 = 44;
 pub const BOOKMARK_H: i32 = 32;
 pub const STATUS_H: i32 = 26;
 pub const SPLITTER_W: i32 = 5;
+pub const TAB_ICON_DIP: i32 = 16;
 pub const TAB_MAX_W: i32 = 232;
 pub const TAB_MIN_W: i32 = 64;
 pub const MIN_TREE_W: i32 = 120;
@@ -282,6 +283,7 @@ pub enum Hit {
     BookmarkOverflow,
     BookmarksBar,
     BookmarkSplitter,
+    PreviewSplitter,
     Splitter,
     PaneSplitter,
     ColumnDivider(usize),
@@ -640,6 +642,46 @@ impl ChromeLayout {
         }
     }
 
+    /// Share spare title space among clipped tabs, preserving the visible indices.
+    pub fn fit_tab_titles(&mut self, titles: &[i32], active: usize) {
+        if self.vertical_tabs || self.tabs.is_empty() || self.tabs.len() != titles.len() { return; }
+        let available: i32 = self.tabs.iter().map(|slot| slot.rect.width).sum();
+        let minimum = scale(TAB_MIN_W, self.dpi).min(available / titles.len() as i32);
+        let maximum = scale(TAB_MAX_W, self.dpi);
+        let padding = scale(12 + TAB_ICON_DIP + 8 + 34, self.dpi);
+        if titles.iter().zip(&self.tabs).all(|(title, slot)| title + padding <= slot.rect.width) {return;}
+        let desired: Vec<i32> = titles.iter().zip(&self.tabs).map(|(title, slot)| {
+            let chrome = if slot.index == active {padding} else {scale(12 + TAB_ICON_DIP + 8 + 10, self.dpi)};
+            (title + chrome).clamp(minimum, maximum)
+        }).collect();
+        let mut widths = vec![minimum; titles.len()];
+        let mut spare = available - minimum * titles.len() as i32;
+        if let Some(index) = self.tabs.iter().position(|slot| slot.index == active) {
+            let extra = (desired[index] - minimum).min(spare);
+            widths[index] += extra;
+            spare -= extra;
+        }
+        while spare > 0 {
+            let pending = widths.iter().zip(&desired).filter(|(w, target)| w < target).count() as i32;
+            if pending == 0 { break; }
+            let share = (spare / pending).max(1);
+            for (width, target) in widths.iter_mut().zip(&desired) {
+                let extra = (target - *width).min(share).min(spare);
+                *width += extra;
+                spare -= extra;
+            }
+        }
+        let mut x = self.tabs[0].rect.x;
+        for (slot, width) in self.tabs.iter_mut().zip(widths) {
+            slot.rect.x = x;
+            slot.rect.width = width;
+            slot.close.x = slot.rect.right() - scale(32, self.dpi);
+            slot.show_close = slot.index == active;
+            x += width;
+        }
+        if !self.new_tab.is_empty() {self.new_tab.x = x + scale(4, self.dpi);}
+    }
+
     /// Scroll only the tab list; selecting and navigating a tab are separate actions.
     pub fn set_tab_viewport(&mut self,count:usize,first:usize){
         self.tabs.truncate(count);
@@ -895,6 +937,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nine_mixed_titles_share_space_and_keep_close_targets_inside() {
+        for dpi in [96,144,192] {
+            let mut layout=ChromeLayout::new(&input(scale(1370,dpi),9,8,dpi));
+            let labels=[24,24,118,112,96,42,26,32,40].map(|n|scale(n,dpi));
+            let right=layout.tabs.last().unwrap().rect.right();
+            layout.fit_tab_titles(&labels,8);
+            assert_eq!(layout.tabs.len(),9);
+            assert!(layout.tabs[2].rect.width>layout.tabs[6].rect.width);
+            assert!(layout.tabs.last().unwrap().rect.right()<=right);
+            assert!(layout.tabs[8].show_close);
+            assert!(layout.tabs[..8].iter().all(|s|!s.show_close));
+            for pair in layout.tabs.windows(2){assert_eq!(pair[0].rect.right(),pair[1].rect.x);}
+        }
+    }
     #[test]
     fn active_tab_stays_visible_when_tabs_overflow() {
         let l = ChromeLayout::new(&input(900, 40, 37, 96));

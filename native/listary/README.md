@@ -25,6 +25,8 @@ window handle and exact expected folder. The native regression pauses the target
 and requires the read to complete with the correct path within 1200 ms. This verifies the plugin contract; it does not replace
 an end-to-end test with an installed Listary application and a standard Open/Save dialog.
 
+External integrations can also read the most recent file window's folder using `ZSDesk.exe --active-folder`. Redirect standard output to read the path. An empty response means that the profile has no visible file window with an active filesystem folder.
+
 ## Listary 7.1: open folders and locate search results
 
 `Prepare-Listary7.ps1` creates a merged copy of an existing `Preferences.json`:

@@ -181,6 +181,10 @@ fn save_window_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
         next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
+        next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
+        next.ui.file_colors.clone_from(&saved.ui.file_colors);
+        next.ui.hide_file_colors=saved.ui.hide_file_colors;
+        next.ui.preview_width=saved.ui.preview_width;
         next.ui.single_click_blank_up=saved.ui.single_click_blank_up;
         next.ui.double_click_blank_up=saved.ui.double_click_blank_up;}
     if next.ui.search_preferences()==*baseline{if let Some(saved)=&saved{next.ui.apply_search_preferences(&saved.ui.search_preferences());}}

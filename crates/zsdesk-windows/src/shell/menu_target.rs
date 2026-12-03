@@ -178,8 +178,8 @@ fn pointer_hit(view:HWND,source:HWND,position:LPARAM)->Hit{
     if position.0==-1 || !matches!(hit.target,ViewMenuTarget::Background|ViewMenuTarget::Unresolved){return hit;}
     let point=POINT{x:position.0 as i16 as i32,y:(position.0>>16) as i16 as i32};
     let mut bounds=RECT::default();
-    let dpi=unsafe{windows::Win32::UI::HiDpi::GetDpiForWindow(view)}.max(96);
-    if unsafe{GetWindowRect(view,&mut bounds)}.is_err() || point.y<bounds.top || (!crate::theme::windows10_shell(crate::theme::os_build()) && point.y-bounds.top>64*dpi as i32/96){return hit;}
+    if unsafe{GetWindowRect(view,&mut bounds)}.is_err() || point.y<bounds.top || point.y>=bounds.bottom
+        || point.x<bounds.left || point.x>=bounds.right {return hit;}
     let window=unsafe{WindowFromPoint(point)};
     if (window==view || unsafe{IsChild(view,window)}.as_bool()) && class(window)=="DirectUIHWND" {
         if let Ok(ui)=unsafe{CoCreateInstance::<_,IUIAutomation>(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}{

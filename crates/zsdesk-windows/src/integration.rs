@@ -454,11 +454,20 @@ pub fn restore_owned(exe: &Path, backup_path: &Path) -> io::Result<bool> {
 
 /// Switches to `level`, keeping a backup of everything it changes in `backup_path`.
 pub fn apply(level: Integration, exe: &Path, backup_path: &Path) -> io::Result<()> {
+    apply_impl(level,exe,backup_path,false)
+}
+
+/// The settings command has explicitly confirmed replacing the current folder handler.
+pub fn apply_confirmed_default(exe:&Path,backup_path:&Path)->io::Result<()>{
+    apply_impl(Integration::Default,exe,backup_path,true)
+}
+
+fn apply_impl(level:Integration,exe:&Path,backup_path:&Path,confirmed:bool)->io::Result<()> {
     if backup_path.try_exists()? {
         let mut backup:Backup=serde_json::from_slice(&std::fs::read(backup_path)?).map_err(io::Error::other)?;
         validate_backup(&backup,exe)?;
         migrate_backup(&mut backup,exe);
-        if level!=Integration::Off&&!changed_groups(&backup)?.is_empty(){
+        if !confirmed && level!=Integration::Off&&!changed_groups(&backup)?.is_empty(){
             return Err(io::Error::other("系统集成已被其他程序或用户更改，已保留后续设置；请先恢复本应用的接管后重新选择"));
         }
         replay_owned(&backup,None)?;std::fs::remove_file(backup_path)?;

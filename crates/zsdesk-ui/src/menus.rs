@@ -217,6 +217,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("隐藏分割线"),"navigation-divider-hidden",true,ui.navigation_divider==NavigationDivider::Hidden),
             ]),
         submenu(zsdesk_core::i18n::text("导航窗格选项"), vec![
+            item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
             submenu(zsdesk_core::i18n::text("库"),vec![
                 entry(zsdesk_core::i18n::text("跟随系统"),"navigation-libraries-system",true,ui.navigation_show_libraries.is_none()),
@@ -274,6 +275,8 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
+        item(zsdesk_core::i18n::text("文件颜色标签…"), "file-colors"),
+        item(zsdesk_core::i18n::text("自定义文件窗口快捷键…"), "local-keys"),
         entry(zsdesk_core::i18n::text("双击空白处返回上一级"),"double-click-blank-up",true,ui.double_click_blank_up),
         entry(zsdesk_core::i18n::text("单击文件夹空白处返回上一级"),"single-click-blank-up",true,ui.single_click_blank_up),
         submenu(zsdesk_core::i18n::text("空格预览方式"),vec![
@@ -297,6 +300,7 @@ fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
 fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
     let builtin=ui.search_backend.is_builtin();
     group(zsdesk_core::i18n::text("搜索"), "settings-search", vec![
+        item(zsdesk_core::i18n::text("筛选当前文件夹… (Ctrl+Shift+F)"), "folder-filter"),
         entry(zsdesk_core::i18n::text("自带搜索"), "search-backend-native", true, builtin),
         entry(zsdesk_core::i18n::text("Everything 搜索"), "search-backend-everything", true, !builtin),
         submenu(zsdesk_core::i18n::text("自带搜索选项"),vec![
@@ -323,7 +327,7 @@ fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
 }
 
 /// Applies a recognized settings choice; the host then saves and relayouts.
-pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
+pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"folder-filter"|"quick-access-remove"|"file-colors"|"local-keys"|"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
 
 /// Settings entries that run an action instead of toggling a preference.
 pub fn interface_action(choice:&str)->bool{

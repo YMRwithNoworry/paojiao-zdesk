@@ -32,14 +32,14 @@ namespace Listary.FileAppPlugin.ZSDesk
 
     public sealed class ZSDeskWindow : IFileWindow
     {
-        private readonly uint process;
         public IntPtr Handle { get; }
         internal ZSDeskWindow(IntPtr window, uint process)
         {
-            this.process = process;
             Handle = window;
+            tab = Task.FromResult<IFileTab>(new ZSDeskTab(window, process));
         }
-        public Task<IFileTab> GetCurrentTab() => Task.FromResult<IFileTab>(new ZSDeskTab(Handle, process));
+        public Task<IFileTab> GetCurrentTab() => tab;
+        private readonly Task<IFileTab> tab;
     }
 
     public sealed class ZSDeskTab : IFileTab, IGetFolder
@@ -63,10 +63,15 @@ namespace Listary.FileAppPlugin.ZSDesk
             // Cross-process GetWindowText reads that caption without sending a
             // synchronous message to ZSdesk's UI thread. The foreign-process
             // check above deliberately excludes GetWindowText's same-process path.
-            const int characters = 32768;
-            var buffer = new StringBuilder(characters);
-            int copied = Native.GetWindowTextW(endpoint, buffer, characters);
-            if (copied <= 0 || copied >= characters) return Task.FromResult(string.Empty);
+            // Avoid a 64 KiB allocation on every Listary poll for ordinary paths.
+            var buffer = new StringBuilder(512);
+            int copied = Native.GetWindowTextW(endpoint, buffer, buffer.Capacity);
+            if (copied == buffer.Capacity - 1)
+            {
+                buffer = new StringBuilder(32769);
+                copied = Native.GetWindowTextW(endpoint, buffer, buffer.Capacity);
+            }
+            if (copied <= 0 || copied >= 32768) return Task.FromResult(string.Empty);
             Native.GetWindowThreadProcessId(window, out currentProcess);
             if (currentProcess != process || Native.Endpoint(window) != endpoint) return Task.FromResult(string.Empty);
             string folder = buffer.ToString();

@@ -14,7 +14,7 @@ struct Transfer {
     screen: [i32; 2],
 }
 
-fn profile_window(window: HWND, profile: &std::path::Path) -> bool {
+pub(super) fn profile_window(window: HWND, profile: &std::path::Path) -> bool {
     let key = crate::instance::property(profile);
     let mut name = [0; 64];
     let count = unsafe { GetClassNameW(window, &mut name) }.max(0) as usize;
