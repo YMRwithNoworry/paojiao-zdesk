@@ -179,7 +179,7 @@ impl PreviewProcess {
     pub(super) fn matches_sender(&self,pid:usize,generation:u64)->bool{
         self.request.generation==generation && self.child.borrow().as_ref().is_some_and(|child|child.id() as usize==pid)
     }
-    fn retire(&mut self)->Option<std::sync::mpsc::Receiver<()>>{
+    fn retire(&mut self)->Option<std::sync::mpsc::Receiver<bool>>{
         let mut child=self.child.borrow_mut().take()?;
         let (finished,receipt)=std::sync::mpsc::channel();
         self.request.close=true;let _=write_json(&self.workspace.join("request.json"),&self.request);
@@ -192,8 +192,14 @@ impl PreviewProcess {
             let deadline=Instant::now()+Duration::from_secs(5);
             while child.try_wait().ok().flatten().is_none()&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(25));}
             if child.try_wait().ok().flatten().is_none(){let _=child.kill();}
-            let _=child.wait();if let Some(job)=job{let _=unsafe{CloseHandle(HANDLE(job as*mut _))};}cleanup(&workspace);
-            let _=finished.send(());
+            let exited=child.wait().is_ok();
+            if let Some(job)=job{let _=unsafe{CloseHandle(HANDLE(job as*mut _))};}
+            let lease=workspace.join("wps-active.lock");
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while lease.try_exists().unwrap_or(true) && Instant::now()<deadline{std::thread::sleep(Duration::from_millis(40));}
+            let released=exited && !lease.try_exists().unwrap_or(true);
+            cleanup(&workspace);
+            let _=finished.send(released);
         });
         Some(receipt)
     }

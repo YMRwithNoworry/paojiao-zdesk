@@ -4,14 +4,28 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild, SetT
 pub(in crate::window) struct RenamePause {
     selection: ViewSnapshot,
     item: Vec<u8>,
-    releases: Vec<std::sync::mpsc::Receiver<()>>,
+    releases: Vec<std::sync::mpsc::Receiver<bool>>,
     started_editor: Option<Instant>,
     saw_editor: bool,
     restore_quick: bool,
+    waiting_since: Instant,
+    waiting_notice: bool,
 }
-fn waiting_for_release(receipts: &mut Vec<std::sync::mpsc::Receiver<()>>) -> bool {
-    receipts.retain(|r| matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-    !receipts.is_empty()
+fn waiting_for_release(receipts: &mut Vec<std::sync::mpsc::Receiver<bool>>) -> Result<bool, ()> {
+    let mut failed = false;
+    receipts.retain(|receipt| match receipt.try_recv() {
+        Ok(true) => false,
+        Err(std::sync::mpsc::TryRecvError::Empty) => true,
+        _ => {
+            failed = true;
+            false
+        }
+    });
+    if failed {
+        Err(())
+    } else {
+        Ok(!receipts.is_empty())
+    }
 }
 fn keep_editor_pause(editing: bool, seen: bool, elapsed: Duration) -> bool {
     editing || (!seen && elapsed < Duration::from_millis(700))
@@ -57,6 +71,8 @@ impl RenamePause {
             releases,
             started_editor: None,
             saw_editor: false,
+            waiting_since: Instant::now(),
+            waiting_notice: false,
             restore_quick,
         })
     }
@@ -92,8 +108,28 @@ impl RenamePause {
             self.saw_editor |= editing;
             return keep_editor_pause(editing, self.saw_editor, start.elapsed());
         }
-        if waiting_for_release(&mut self.releases) {
-            return true;
+        match waiting_for_release(&mut self.releases) {
+            Ok(true) => {
+                if !self.waiting_notice && self.waiting_since.elapsed() > Duration::from_millis(350)
+                {
+                    self.waiting_notice = true;
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.show_message(
+                            zsdesk_core::i18n::text("正在释放文件预览，随后进入重命名…").into(),
+                        );
+                    }
+                }
+                return true;
+            }
+            Err(()) => {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.show_message(
+                        zsdesk_core::i18n::text("文件预览仍在释放，请稍后再重命名。").into(),
+                    );
+                }
+                return false;
+            }
+            Ok(false) => {}
         }
         let owner = self.selection.owner();
         if unsafe { GetForegroundWindow() } != owner {
@@ -157,12 +193,15 @@ mod rename_pause_tests {
         let (p1, r1) = mpsc::channel();
         let (p2, r2) = mpsc::channel();
         let mut receipts = vec![r1, r2];
-        p1.send(())?;
-        assert!(waiting_for_release(&mut receipts));
+        p1.send(true)?;
+        assert_eq!(waiting_for_release(&mut receipts), Ok(true));
         assert!(fs::rename(&path, &target).is_err());
         drop(locked);
-        p2.send(())?;
-        assert!(!waiting_for_release(&mut receipts));
+        p2.send(true)?;
+        assert_eq!(waiting_for_release(&mut receipts), Ok(false));
+        let (tx, rx) = mpsc::channel();
+        tx.send(false)?;
+        assert_eq!(waiting_for_release(&mut vec![rx]), Err(()));
         fs::rename(&path, &target)?;
         fs::remove_file(target)?;
         assert!(keep_editor_pause(false, false, Duration::ZERO));
