@@ -389,6 +389,7 @@ fn run_preview(output:&std::path::Path)->Result<serde_json::Value> {
     let pdf_preview=quick_preview::QuickPreview::open_hidden(owner.0,&pdf)?;
     let pdf_snapshot=pdf_preview.snapshot();
     ensure!(!unsafe {IsWindowVisible(pdf_snapshot.hwnd)}.as_bool(),"PDF preview became visible");
+    ensure!(pdf_snapshot.kind=="pdf" && pdf_snapshot.image_bytes>0,"PDF contents were not rendered");
     ensure!(same_dpi(),"system preview activation changed caller DPI");
     drop(pdf_preview);pump();
     ensure!(!unsafe {IsWindow(Some(pdf_snapshot.hwnd))}.as_bool(),"PDF preview HWND survived close");

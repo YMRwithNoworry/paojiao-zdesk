@@ -276,7 +276,6 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
         item(zsdesk_core::i18n::text("文件颜色标签…"), "file-colors"),
-        item(zsdesk_core::i18n::text("自定义文件窗口快捷键…"), "local-keys"),
         entry(zsdesk_core::i18n::text("双击空白处返回上一级"),"double-click-blank-up",true,ui.double_click_blank_up),
         entry(zsdesk_core::i18n::text("单击文件夹空白处返回上一级"),"single-click-blank-up",true,ui.single_click_blank_up),
         submenu(zsdesk_core::i18n::text("空格预览方式"),vec![
@@ -533,7 +532,11 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
     items.extend([
         MenuItemSpec::Separator,
         item(zsdesk_core::i18n::text("文件夹选项"), "folder-options"),
-        item(zsdesk_core::i18n::text("键盘快捷键"), "shortcuts"),
+        submenu(zsdesk_core::i18n::text("键盘快捷键"),vec![
+            item(zsdesk_core::i18n::text("自定义文件窗口快捷键…"),"local-keys"),
+            item(zsdesk_core::i18n::text("搜索快捷键设置"),"shortcuts-global"),
+            item(zsdesk_core::i18n::text("查看快捷键列表"),"shortcuts"),
+        ]),
         item(zsdesk_core::i18n::text("诊断日志…"), "diagnostics"),
         item(zsdesk_core::i18n::text("关于 ZSDesk"), "about"),
     ]);

@@ -47,6 +47,12 @@ pub(super) fn shell_thumbnail(path: &Path, width: i32, height: i32, background: 
     Ok(ImagePreview {width:w,height:h,pixels,#[cfg(test)] stats:DecodeStats{source:[w,h],native:[w,h],orientation:1,color_managed:false}})
 }
 
+pub(super) fn page_bitmap(width:u32,height:u32,pixels:Vec<u8>)->Result<ImagePreview>{
+    let (_,bytes)=checked_bytes(width,height,4,MAX_NATIVE_BYTES)?;
+    ensure!(bytes==pixels.len(),"Invalid PDF page buffer");
+    Ok(ImagePreview{width,height,pixels,#[cfg(test)]stats:DecodeStats{source:[width,height],native:[width,height],orientation:1,color_managed:false}})
+}
+
 pub(super) fn dimensions_allowed(width:u32,height:u32)->bool{
     width>0&&height>0&&width<=100_000&&height<=100_000&&u64::from(width)*u64::from(height)<=MAX_SOURCE_PIXELS
 }

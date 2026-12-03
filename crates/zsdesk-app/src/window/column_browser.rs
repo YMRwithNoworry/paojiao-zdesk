@@ -130,11 +130,13 @@ impl Drop for ParentColumn {
         }
     }
 }
-pub(super) fn column_rects(area: LayoutRect, gap: i32) -> (LayoutRect, LayoutRect, LayoutRect) {
+pub(super) fn column_rects(area: LayoutRect, gap: i32, saved:Option<i32>, minimum:i32) -> (LayoutRect, LayoutRect, LayoutRect) {
     let gap = gap.min(area.width / 2);
     let space = area.width - 2 * gap;
     let left = space / 5;
-    let preview = space * 27 / 100;
+    let room=space-left;
+    let minimum=minimum.min(room/2).max(0);
+    let preview=saved.unwrap_or(space*27/100).clamp(minimum,room-minimum);
     let middle = space - left - preview;
     (
         LayoutRect::new(area.x, area.y, left, area.height),
@@ -685,10 +687,13 @@ mod tests {
     fn three_columns_stay_inside_the_browser_at_every_width() {
         for width in [0, 1, 2, 3, 99, 800, 2049] {
             let a = LayoutRect::new(15, 33, width, 400);
-            let (l, m, r) = column_rects(a, 2);
+            let (l, m, r) = column_rects(a, 8,None,120);
             assert!(l.right() <= m.x && m.right() <= r.x);
             assert_eq!(r.right(), a.right());
             assert_eq!(l.x, a.x);
+            let (_,middle,wide)=column_rects(a,8,Some(1200),120);
+            assert!(wide.x>=middle.right() && wide.right()==a.right());
+            if width>=800{assert!(wide.width>r.width && middle.width>=120);}
         }
     }
 }

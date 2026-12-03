@@ -27,6 +27,8 @@ const CLASS_NAME: PCWSTR = windows::core::w!("ZSDesk.QuickPreview");
 const RECOLOR_IMAGE:u32=WM_APP+55;
 #[path="image_decode.rs"]
 mod image_decode;
+#[path="pdf_preview.rs"]
+mod pdf_preview;
 use image_decode::ImagePreview;
 #[path="media_preview.rs"]
 mod media_preview;
@@ -43,7 +45,7 @@ impl QuickPreview {
     pub(super) fn take_activation(&self) -> Option<PathBuf> { self.state.activation.take() }
     pub(super) fn window(&self)->HWND{self.state.hwnd.get()}
     pub(super) fn status(&self)->(String,String){
-        let kind=match &*self.state.content.borrow(){Content::Empty=>"information",Content::Handler(preview)=>if preview.rendered.is_some(){"wps"}else{"system"},Content::Text(_)=>"text",Content::Folder(_)=>"folder",Content::Image(_)=>"image",Content::Media(_)=>"media"};
+        let kind=match &*self.state.content.borrow(){Content::Empty=>"information",Content::Handler(preview)=>if preview.rendered.is_some(){"wps"}else{"system"},Content::Text(_)=>"text",Content::Folder(_)=>"folder",Content::Image(_)=>"image",Content::Pdf(_)=>"pdf",Content::Media(_)=>"media"};
         (kind.into(),self.state.notice.borrow().clone())
     }
     pub(super) fn open(owner: HWND, path: &Path) -> Result<Self> {
@@ -71,7 +73,7 @@ impl QuickPreview {
             colors:Cell::new(colors),requested_dark:Cell::new(dark),refreshing_theme:Cell::new(false),laying_out:Cell::new(false),allow_system_handler, provider, hover,embedded:embedded.is_some() });
         let bounds = embedded.unwrap_or_else(||initial_bounds(owner));
         let hwnd = unsafe { CreateWindowExW(if embedded.is_some(){WINDOW_EX_STYLE::default()}else{WS_EX_TOOLWINDOW | if hover { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE::default() }}, CLASS_NAME, windows::core::PCWSTR(zsdesk_core::i18n::wide("快速预览").as_ptr()),
-            if embedded.is_some(){WS_CHILD|WS_CLIPCHILDREN}else{WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN},
+            if embedded.is_some(){WS_CHILD|WS_CLIPCHILDREN}else{WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN},
             bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
             Some(owner), None, Some(instance), Some((&state as *const Rc<PreviewState>).cast()))? };
         state.hwnd.set(hwnd);
@@ -167,6 +169,12 @@ impl QuickPreview {
         // WIC images use the bounded local pipeline before third-party handlers.
         // This keeps large photographs in the disposable preview worker and
         // avoids handlers decoding a full-resolution bitmap unnecessarily.
+        let pdf = if extension(path)=="pdf" {
+            match pdf_preview::render(path,0){
+                Ok(page)=>Some(Content::Pdf(page)),
+                Err(error)=>{handler_error=Some(format!("PDF: {error:#}"));None}
+            }
+        }else{None};
         let content = if is_image_path(path) && metadata.len() <= MAX_IMAGE_BYTES {
             let bounds=((rect.right-rect.left).max(1)as u32,(rect.bottom-rect.top).max(1)as u32);
             match image_decode::decode(path,self.state.colors.get().background,bounds,||self.state.hwnd.get()!=hwnd||image_request_cancelled(path)) {
@@ -174,7 +182,7 @@ impl QuickPreview {
                 Err(error)=>{handler_error=Some(zsdesk_core::tr_format!("图片预览失败：{error:#}", error=error));None}
             }
         } else {None};
-        let content=content.or_else(||if media_preview::supported(path)&&self.is_open()&&!image_request_cancelled(path){
+        let content=pdf.or(content).or_else(||if media_preview::supported(path)&&self.is_open()&&!image_request_cancelled(path){
             match MediaPreview::open(hwnd,path,rect,self.state.colors.get().dark,self.state.hover){
                 Ok(media)=>Some(Content::Media(Rc::new(media))),Err(error)=>{handler_error=Some(zsdesk_core::tr_format!("系统媒体预览不可用：{error:#}。可使用 QuickLook 或默认播放器打开。", error=error));None}
             }
@@ -261,6 +269,7 @@ impl QuickPreview {
             Content::Text(text) => ("text", 0, Some(text.0)),
             Content::Folder(list) => ("folder", 0, Some(list.0)),
             Content::Image(image) => ("image", image.pixels.len(), None),
+            Content::Pdf(page) => ("pdf",page.image.pixels.len(),None),
             Content::Media(_) => ("media", 0, None),
         };
         PreviewSnapshot { hwnd: self.state.hwnd.get(), kind, image_bytes: bytes, text_child: child,
@@ -322,7 +331,7 @@ impl Drop for PreviewDpiScope {
     fn drop(&mut self) { if !self.0.0.is_null() { unsafe { SetThreadDpiAwarenessContext(self.0); } } }
 }
 
-enum Content { Empty, Handler(SystemPreview), Text(TextPreview), Folder(TextPreview), Image(ImagePreview),Media(Rc<MediaPreview>) }
+enum Content { Empty, Handler(SystemPreview), Text(TextPreview), Folder(TextPreview), Image(ImagePreview),Pdf(pdf_preview::Page),Media(Rc<MediaPreview>) }
 struct TextPreview(HWND);
 impl Drop for TextPreview {
     fn drop(&mut self) { if unsafe { IsWindow(Some(self.0)) }.as_bool() { let _ = unsafe { DestroyWindow(self.0) }; } }
@@ -349,6 +358,20 @@ impl PreviewState {
         let margin = self.s(12);
         let top = self.s(54) + if self.dates.borrow().is_some() { 2*self.date_line_height() } else { 0 };
         RECT { left: margin, top, right: (rect.right - margin).max(margin), bottom: (rect.bottom - self.s(32)).max(top) }
+    }
+    fn turn_pdf(&self, forward:bool)->bool{
+        let next=match &*self.content.borrow(){
+            Content::Pdf(page)=>if forward {page.index.saturating_add(1).min(page.count-1)}else{page.index.saturating_sub(1)},
+            _=>return false,
+        };
+        if matches!(&*self.content.borrow(),Content::Pdf(page) if page.index==next){return true;}
+        let path=self.path.borrow().clone();
+        match pdf_preview::render(&path,next){
+            Ok(page) if !image_request_cancelled(&path)=>{self.content.replace(Content::Pdf(page));self.invalidate();}
+            Err(error)=>{self.notice.replace(error.to_string()); self.invalidate();}
+            _=>{}
+        }
+        true
     }
     fn invalidate(&self) {
         let hwnd = self.hwnd.get();
@@ -464,11 +487,19 @@ impl PreviewState {
             }
         }
         let mut footer = RECT { left: self.s(12), top: (client.bottom - self.s(28)).max(0), right: client.right - self.s(12), bottom: client.bottom };
-        draw_text(dc, if self.embedded{zsdesk_core::i18n::text("Alt+P 关闭预览窗格")}else{zsdesk_core::i18n::text("空格 / Esc 关闭")}, &mut footer, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+        if let Content::Pdf(page)=&*self.content.borrow(){
+            let notice=self.notice.borrow();
+            let nav=if notice.is_empty(){format!("◀     {} / {}     ▶",page.index+1,page.count)}else{notice.clone()};
+            draw_text(dc,&nav,&mut footer,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
+        }else{draw_text(dc, if self.embedded{zsdesk_core::i18n::text("Alt+P 关闭预览窗格")}else{zsdesk_core::i18n::text("空格 / Esc 关闭")}, &mut footer, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);}
         let content = self.content_rect();
         match &*self.content.borrow() {
-            Content::Image(image) => {
-                let (w, h) = fit_dimensions(image.width, image.height, (content.right - content.left).max(1) as u32, (content.bottom - content.top).max(1) as u32);
+            Content::Image(image) | Content::Pdf(pdf_preview::Page{image,..}) => {
+                let bounds=((content.right-content.left).max(1) as u32,(content.bottom-content.top).max(1) as u32);
+                let (w,h)=if matches!(&*self.content.borrow(),Content::Pdf(_)){
+                    let zoom=(f64::from(bounds.0)/f64::from(image.width)).min(f64::from(bounds.1)/f64::from(image.height));
+                    ((f64::from(image.width)*zoom).round().max(1.0) as u32,(f64::from(image.height)*zoom).round().max(1.0) as u32)
+                }else{fit_dimensions(image.width,image.height,bounds.0,bounds.1)};
                 let x = content.left + ((content.right - content.left) - w as i32) / 2;
                 let y = content.top + ((content.bottom - content.top) - h as i32) / 2;
                 let bitmap = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -535,6 +566,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL if matches!(&*state.content.borrow(),Content::Pdf(_))=>{
+            let delta=(wp.0>>16)as i16;
+            if delta!=0{state.turn_pdf(delta<0);} LRESULT(0)
+        }
+        WM_KEYDOWN if matches!(wp.0,0x21|0x22) && state.turn_pdf(wp.0==0x22)=>LRESULT(0),
+        WM_LBUTTONUP if matches!(&*state.content.borrow(),Content::Pdf(_))=>{
+            let mut rect=RECT::default();let _=unsafe{GetClientRect(hwnd,&mut rect)};
+            if super::y_lparam(lp.0)>=rect.bottom-state.s(32){state.turn_pdf(super::x_lparam(lp.0)>=rect.right/2);}
+            LRESULT(0)
+        }
         WM_MOUSEACTIVATE if state.hover => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR if wp.0==hwnd.0 as usize && lp.0 as u16==HTCLIENT as u16=>{
             if let Ok(cursor)=unsafe{LoadCursorW(None,IDC_ARROW)}{unsafe{SetCursor(Some(cursor));}LRESULT(1)}
@@ -546,12 +587,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         }
         WM_PAINT => { state.paint(); LRESULT(0) }
         WM_GETMINMAXINFO => {
-            if lp.0 != 0 {
+            let default=unsafe{DefWindowProcW(hwnd,message,wp,lp)};
+            if !state.embedded && lp.0 != 0 {
                 let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
                 info.ptMinTrackSize.x = state.s(320);
                 info.ptMinTrackSize.y = state.s(220);
             }
-            LRESULT(0)
+            default
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let text = matches!(&*state.content.borrow(), Content::Text(text) if text.0.0 as isize == lp.0);

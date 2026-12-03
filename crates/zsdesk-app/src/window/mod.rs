@@ -49,7 +49,7 @@ mod view_memory;
 mod shell_registration;
 mod deferred_selection;
 mod rename_follow;
-mod local_keys;
+pub(crate) mod local_keys;
 pub(crate) fn active_folder(profile:&std::path::Path)->Option<PathBuf>{listary::most_recent_folder(profile)}
 mod folder_filter;
 mod file_colors;
@@ -249,11 +249,38 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
     let mut middle_click=hover_preview::MiddleClick::new(hwnd);
     let mut gestures=mouse_gestures::MouseGestures::default();
     let mut blank_clicks=pane_input::BlankClicks::default();
+    let mut rename_pause:Option<preview_process::RenamePause>=None;
     let mut last_space_preview=slot.borrow().as_ref().is_none_or(|state|state.session.ui.space_preview);
     loop {
         let result = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
         if result <= 0 { break; }
         if crate::utility_panel::dispatch_if_owned(&msg){continue;}
+        let worker_rename=msg.hwnd==hwnd && msg.message==preview_process::RENAME_ENTRY;
+        let preview_present=quick_preview.is_some()||pane_preview.is_some();
+        if (preview_present||rename_pause.is_some()) && (worker_rename||matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN)){
+            let mods=keyboard::Modifiers{control:unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0,shift:unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0,alt:unsafe{GetKeyState(VK_MENU.0 as i32)}<0};
+            let recognized=slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|state|{
+                if worker_rename{
+                    [quick_preview.as_ref(),pane_preview.as_ref()].into_iter().flatten().any(|p|p.matches_sender(msg.wParam.0,msg.lParam.0 as u64) && p.rename_key()==local_keys::rename_binding(&state.session.ui))
+                }else{!text_input_window(msg.hwnd)&&!text_input_window(unsafe{GetFocus()})
+                    && unsafe{GetKeyState(VK_LWIN.0 as i32)}>=0 && unsafe{GetKeyState(VK_RWIN.0 as i32)}>=0
+                    && (msg.hwnd==hwnd || state.file_view_for_input(msg.hwnd).is_some()) && local_keys::rename_key(&state.session.ui,msg.wParam.0 as u16,mods)}
+            }));
+            if recognized{
+                if rename_pause.is_none(){
+                    if !worker_rename{dual_pane::activate_for_message(&slot,&msg);}
+                    let worker_path=if worker_rename{
+                        [quick_preview.as_ref(),pane_preview.as_ref()].into_iter().flatten().find(|p|p.matches_sender(msg.wParam.0,msg.lParam.0 as u64)).map(|p|p.target().to_owned())
+                    }else{None};
+                    rename_pause=preview_process::RenamePause::begin(&slot,&mut quick_preview,&mut pane_preview,worker_path.as_deref());
+                    if rename_pause.is_some(){hover_preview.dismiss(&mut quick_preview);}
+                }
+                if rename_pause.is_some(){continue;}
+            }
+            if worker_rename{continue;}
+        }
+        if rename_pause.as_ref().is_some_and(|p|p.waiting()) && matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN|WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_POINTERDOWN){rename_pause=None;}
+
         if matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN|WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN|WM_MOUSEWHEEL|WM_MOUSEHWHEEL|WM_POINTERDOWN){
             zsdesk_windows::shell::file_transfer::note_user_input(msg.hwnd);
             if let Ok(mut slot) = slot.try_borrow_mut() {
@@ -280,18 +307,26 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
             continue;
         }
         if msg.hwnd==hwnd && msg.message==WM_TIMER && msg.wParam.0==preview_process::TIMER {
-            if let Some((dark,percent))=slot.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|(state.dark,state.session.ui.interface_text_percent))){
-                for preview in [quick_preview.as_mut(),pane_preview.as_mut()].into_iter().flatten(){let _=preview.set_dark(dark);let _=preview.set_text_percent(percent);}
+            if let Some((dark,percent,key))=slot.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|(state.dark,state.session.ui.interface_text_percent,local_keys::rename_binding(&state.session.ui)))){
+                for preview in [quick_preview.as_mut(),pane_preview.as_mut()].into_iter().flatten(){let _=preview.set_dark(dark);let _=preview.set_input_preferences(percent,key);}
             }
             for error in preview_process::poll_previews(&mut quick_preview,&mut pane_preview){
                 if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(error);}}
             }
-            preview_process::sync_pane(hwnd,&slot,&mut pane_preview);
-            if !preview_process::needs_timer(&quick_preview,&pane_preview){let _=unsafe{KillTimer(Some(hwnd),preview_process::TIMER)};}
+            if rename_pause.as_mut().is_some_and(|pause|!pause.tick(&slot)){
+                if let Some((path,provider,dark))=rename_pause.take().and_then(|pause|pause.reopen_quick(&slot)){
+                    match preview_process::PreviewProcess::open_with_options(hwnd,&path,provider,dark,false){
+                        Ok(preview)=>quick_preview=Some(preview),
+                        Err(error)=>if let Some(state)=slot.borrow_mut().as_mut(){state.show_message(error.to_string());},
+                    }
+                }
+            }
+            if rename_pause.is_none(){preview_process::sync_pane(hwnd,&slot,&mut pane_preview);}
+            if rename_pause.is_none() && !preview_process::needs_timer(&quick_preview,&pane_preview){let _=unsafe{KillTimer(Some(hwnd),preview_process::TIMER)};}
             continue;
         }
         if middle_click.process(&msg,&slot){hover_preview.dismiss(&mut quick_preview);continue;}
-        if hover_preview.process(&msg,&slot,&mut quick_preview) {continue;}
+        if rename_pause.is_none() && hover_preview.process(&msg,&slot,&mut quick_preview) {continue;}
         if let Some(preview)=quick_preview.as_mut().filter(|p|p.owns_window(msg.hwnd)){
             if !preview.pre_translate(&msg){unsafe{let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}
             continue;
@@ -363,7 +398,8 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
             }
         }
         unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
-        if [WM_ACTION,WM_LAYOUT,WM_SIZE,WM_SHELL_SELECTION_CHANGED,WM_SHELL_NAVIGATED].contains(&msg.message){
+        if rename_pause.is_none() && ([WM_ACTION,WM_LAYOUT,WM_SIZE,WM_SHELL_SELECTION_CHANGED,WM_SHELL_NAVIGATED].contains(&msg.message)
+            || (msg.message==WM_MOUSEMOVE && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.preview_resize.is_some())))){
             preview_process::sync_pane(hwnd,&slot,&mut pane_preview);
         }
         if msg.message==WM_SHELL_SELECTION_CHANGED {
@@ -666,9 +702,9 @@ impl WindowState {
         LayoutRect::new(x,l.browser.y,(right-x).max(0),l.browser.height)
     }
     pub(super) fn chrome_hit(&self,x:i32,y:i32)->Hit{
-        if self.columns.active{for i in 0..2{if self.column_divider(i).contains(x,y){return Hit::ColumnDivider(i);}}}
-        if !self.columns.active && self.preview_rect.is_some_and(|r|
-            x >= r.x-self.s(6) && x < r.x && y >= r.y && y < r.bottom()) {
+        if self.columns.active && self.column_divider(0).contains(x,y){return Hit::ColumnDivider(0);}
+        if self.preview_rect.is_some_and(|r|
+            x >= r.x-self.s(8) && x < r.x && y >= r.y && y < r.bottom()) {
             return Hit::PreviewSplitter;
         }
         let hit = self.layout.hit_with_top_edge(x,y,screen_edge_window(self.hwnd));
@@ -715,27 +751,17 @@ impl WindowState {
         let mut layout=ChromeLayout::new(&input);
         layout.retain_tab_viewport(&self.layout,self.session.tabs.len(),self.session.active_tab);
         if layout.vertical_tabs{if let Some(first)=self.side_tab_first{layout.set_tab_viewport(self.session.tabs.len(),first);}}else{self.side_tab_first=None;}
-        if !layout.vertical_tabs {
-            if let Some(gfx) = &self.gfx {
-                let style = self.ui_style();
-                let titles = layout.tabs.iter().map(|slot| {
-                    let title = self.session.tabs[slot.index].current().title();
-                    gfx.measure(&title, &style, self.sf(320.0)).0.ceil() as i32
-                }).collect::<Vec<_>>();
-                layout.fit_tab_titles(&titles, self.session.active_tab);
-            }
-        }
         self.layout=layout;
         self.preview_rect=None;
         if self.columns.active {
-            let (left,middle,right)=column_browser::column_rects(self.layout.browser,self.s(1));
+            let (left,middle,right)=column_browser::column_rects(self.layout.browser,self.s(8),self.session.ui.preview_width.map(|dip|self.s(dip.clamp(120,32767))),self.s(120));
             self.columns.bounds=left;self.layout.browser=middle;self.preview_rect=Some(right);
         } else if self.session.ui.show_preview && self.layout.browser.width>self.s(240){
             let area=self.layout.browser;
-            let width = self.session.ui.preview_width.map(|dip| self.s(dip.clamp(120, 1600)))
+            let width = self.session.ui.preview_width.map(|dip| self.s(dip.clamp(120,32767)))
                 .unwrap_or_else(|| (area.width/3).clamp(self.s(280),self.s(520)))
                 .min(area.width-self.s(160));
-            self.layout.browser.width -= width + self.s(6);
+            self.layout.browser.width -= width + self.s(8);
             self.preview_rect=Some(LayoutRect::new(area.x+area.width-width,area.y,width,area.height));
         }
         self.layout_dual_pane();
@@ -1536,7 +1562,7 @@ impl WindowState {
                         self.session.ui.local_shortcuts=saved.ui.local_shortcuts;
                         self.session.ui.file_colors=saved.ui.file_colors;
                         self.session.ui.hide_file_colors=saved.ui.hide_file_colors;
-                        self.session.ui.preview_width=saved.ui.preview_width;
+                        if self.preview_resize.is_none(){self.session.ui.preview_width=saved.ui.preview_width;}
                     }
                     context_menu::schedule_prewarm(self.hwnd);
                 }

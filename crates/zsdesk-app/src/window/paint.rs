@@ -221,14 +221,14 @@ impl WindowState {
                 }
             }
             let icon_size = self.sf(ICON_DIP as f32);
-            let icon_rect = RectF::new(r.x + self.sf(12.0), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
+            let icon_rect = RectF::new(r.x + self.sf(if self.layout.vertical_tabs{12.0}else{8.0}), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
             let show_close = slot.show_close || hovered;
             if self.session.tabs[slot.index].locked&&!show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
             else if let Some(Some(bitmap)) = icons.get(n) { cv.image(bitmap, pixel_aligned_icon(icon_rect), 1.0); }
             else { cv.glyph(if matches!(self.session.tabs[slot.index].current(),ShellLocation::Search{..}){glyph::SEARCH}else{glyph::FOLDER}, icon_rect, self.sf(14.0), text); }
             let title_right = if show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
             let title = self.session.tabs[slot.index].current().title();
-            let title_x = icon_rect.right() + self.sf(8.0);
+            let title_x = icon_rect.right() + self.sf(if self.layout.vertical_tabs{8.0}else{5.0});
             cv.text(&title, RectF::new(title_x, r.y, (title_right - title_x).max(0.0), r.h), &self.ui_style().weight(appearance.weight), text);
             if show_close {
                 let close = rf(slot.close);
@@ -505,6 +505,14 @@ impl WindowState {
             } else {
                 cv.line(middle,split.y,middle,split.bottom(),c(p.divider),1.0);
             }}
+        }
+        if let Some(rect)=self.preview_rect{
+            let grip_width=self.s(8) as f32;
+            let x=rect.x as f32-grip_width/2.0;
+            cv.line(x,rect.y as f32,x,rect.bottom() as f32,c(p.divider),1.0);
+            let mid=(rect.y+rect.height/2) as f32;
+            cv.round(RectF::new(x-self.sf(1.5),mid-self.sf(14.0),self.sf(3.0),self.sf(28.0)),self.sf(1.5),
+                c(if self.hover==Hit::PreviewSplitter||self.preview_resize.is_some(){p.accent}else{p.text_secondary}));
         }
         if !l.bookmark_splitter.is_empty()&&self.session.ui.navigation_divider.visible(self.hover==Hit::BookmarkSplitter,self.bookmark_resize.is_some())&&(self.hover==Hit::BookmarkSplitter||self.bookmark_resize.is_some()){cv.fill(rf(l.bookmark_splitter),c(p.hover));}
         if !l.splitter.is_empty() && self.session.ui.navigation_divider.visible(self.hover==Hit::Splitter,self.splitter_drag.is_some()) {

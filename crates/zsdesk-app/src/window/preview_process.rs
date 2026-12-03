@@ -10,13 +10,15 @@ use zsdesk_core::model::explorer::PreviewProviderPreference;
 pub(super) mod selection;
 use selection::{ViewIdentity,ViewSnapshot};
 
+pub(super) const RENAME_ENTRY:u32=WM_APP+193;
 pub(super) const ACTIVATE_ENTRY:u32 = WM_APP + 192;
 pub(super) const TIMER:usize=8;
 const LOAD_TIMEOUT:Duration=Duration::from_secs(30);
 static SERIAL:AtomicU64=AtomicU64::new(1);
 fn normal_text_percent()->u16 { 100 }
+fn default_rename_key()->(u32,u16){(0,windows::Win32::UI::Input::KeyboardAndMouse::VK_F2.0)}
 #[derive(Clone,Serialize,Deserialize)]
-struct Request{#[serde(default="normal_text_percent")] text_percent:u16,parent:u32,owner:isize,path:PathBuf,provider:PreviewProviderPreference,dark:bool,hover:bool,generation:u64,close:bool,embedded:Option<[i32;4]>}
+struct Request{#[serde(default="default_rename_key")] rename_key:(u32,u16),#[serde(default="normal_text_percent")] text_percent:u16,parent:u32,owner:isize,path:PathBuf,provider:PreviewProviderPreference,dark:bool,hover:bool,generation:u64,close:bool,embedded:Option<[i32;4]>}
 #[derive(Serialize,Deserialize)]
 struct Status{pid:u32,hwnd:isize,generation:u64,ready:bool,kind:String,notice:String}
 
@@ -64,7 +66,7 @@ impl PreviewProcess {
         let workspace=root.join(format!("preview-{}-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
         fs::create_dir(&workspace)?;
-        let request=Request{text_percent:100,parent:std::process::id(),owner:owner.0 as isize,path:path.to_path_buf(),provider,dark,hover,generation:1,close:false,embedded};
+        let request=Request{rename_key:default_rename_key(),text_percent:100,parent:std::process::id(),owner:owner.0 as isize,path:path.to_path_buf(),provider,dark,hover,generation:1,close:false,embedded};
         // Errors before spawning still own this newly created protocol directory.
         let prepared=(||->Result<_>{
             write_json(&workspace.join("request.json"),&request)?;
@@ -115,9 +117,9 @@ impl PreviewProcess {
             let _=unsafe{SetWindowPos(hwnd,None,bounds[0],bounds[1],bounds[2],bounds[3],SWP_NOACTIVATE|SWP_NOZORDER|SWP_ASYNCWINDOWPOS)};
         }
     }
-    pub(super) fn set_text_percent(&mut self,percent:u16)->Result<()>{
-        if self.request.text_percent==percent {return Ok(());}
-        let mut next=self.request.clone();next.text_percent=percent;
+    pub(super) fn set_input_preferences(&mut self,percent:u16,rename_key:(u32,u16))->Result<()>{
+        if self.request.text_percent==percent && self.request.rename_key==rename_key {return Ok(());}
+        let mut next=self.request.clone();next.text_percent=percent;next.rename_key=rename_key;
         if self.child.borrow().is_some(){write_json(&self.workspace.join("request.json"),&next)?;}
         self.request=next;Ok(())
     }
@@ -171,8 +173,15 @@ impl PreviewProcess {
     fn replace_pane(&self,provider:PreviewProviderPreference,path:&Path)->bool{
         self.request.provider!=provider||(!self.is_open()&&self.request.path!=path)
     }
-    pub(super) fn close(&mut self){
-        let Some(mut child)=self.child.borrow_mut().take() else{return;};
+    pub(super) fn close(&mut self){let _=self.retire();}
+    pub(super) fn rename_key(&self)->(u32,u16){self.request.rename_key}
+    pub(super) fn target(&self)->&Path{&self.request.path}
+    pub(super) fn matches_sender(&self,pid:usize,generation:u64)->bool{
+        self.request.generation==generation && self.child.borrow().as_ref().is_some_and(|child|child.id() as usize==pid)
+    }
+    fn retire(&mut self)->Option<std::sync::mpsc::Receiver<()>>{
+        let mut child=self.child.borrow_mut().take()?;
+        let (finished,receipt)=std::sync::mpsc::channel();
         self.request.close=true;let _=write_json(&self.workspace.join("request.json"),&self.request);
         let window=self.hwnd.replace(HWND::default());
         if !window.0.is_null(){let _=unsafe{PostMessageW(Some(window),WM_CLOSE,WPARAM(0),LPARAM(0))};}
@@ -184,10 +193,16 @@ impl PreviewProcess {
             while child.try_wait().ok().flatten().is_none()&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(25));}
             if child.try_wait().ok().flatten().is_none(){let _=child.kill();}
             let _=child.wait();if let Some(job)=job{let _=unsafe{CloseHandle(HANDLE(job as*mut _))};}cleanup(&workspace);
+            let _=finished.send(());
         });
+        Some(receipt)
     }
 }
 impl Drop for PreviewProcess{fn drop(&mut self){self.close();}}
+
+#[path="preview_rename.rs"]
+mod rename;
+pub(super) use rename::RenamePause;
 
 pub(super) fn poll_previews(quick:&mut Option<PreviewProcess>,pane:&mut Option<PreviewProcess>)->Vec<String>{
     let mut errors=Vec::new();
@@ -235,6 +250,18 @@ fn run_worker(path:&Path)->Result<()>{
     unsafe{SetTimer(Some(preview.window()),99,100,None);}
     let mut message=MSG::default();
     while preview.is_open()&&unsafe{GetMessageW(&mut message,None,0,0)}.0>0{
+        if matches!(message.message,WM_KEYDOWN|WM_SYSKEYDOWN) {
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            let down=|key:VIRTUAL_KEY|unsafe{GetKeyState(key.0 as i32)}<0;
+            let mask=u32::from(down(VK_CONTROL))*MOD_CONTROL.0|u32::from(down(VK_SHIFT))*MOD_SHIFT.0|u32::from(down(VK_MENU))*MOD_ALT.0;
+            if !down(VK_LWIN) && !down(VK_RWIN) && request.rename_key==(mask,message.wParam.0 as u16){
+                if message.lParam.0 as usize & (1<<30)==0 {
+                    let _=unsafe{SetForegroundWindow(owner)};
+                    let _=unsafe{PostMessageW(Some(owner),RENAME_ENTRY,WPARAM(std::process::id() as usize),LPARAM(request.generation as isize))};
+                }
+                continue;
+            }
+        }
         if request.embedded.is_some() && matches!(message.message,WM_KEYDOWN|WM_SYSKEYDOWN){
             use windows::Win32::UI::Input::KeyboardAndMouse::*;
             let ctrl=unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0;let alt=unsafe{GetKeyState(VK_MENU.0 as i32)}<0;
@@ -251,6 +278,7 @@ fn run_worker(path:&Path)->Result<()>{
             if !owner_alive(&request){break;}
             if let Ok(next)=read_request(path){
                 if next.parent!=request.parent||next.owner!=request.owner||next.close{break;}
+                request.rename_key=next.rename_key;
                 if next.text_percent!=request.text_percent {preview.set_text_percent(next.text_percent);request.text_percent=next.text_percent;}
                 if next.dark!=request.dark{preview.set_dark(next.dark);request.dark=next.dark;}
                 if next.generation!=request.generation{request=next;load(&mut preview,&request)?;}
@@ -281,6 +309,11 @@ fn pane_context(slot:&super::Slot)->Option<([i32;4],PreviewProviderPreference,bo
 pub(super) fn sync_pane(owner:HWND,slot:&super::Slot,pane:&mut Option<PreviewProcess>){
     let context=pane_context(slot);
     let Some((bounds,provider,dark))=context else{*pane=None;return;};
+    let focus=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()};
+    if super::text_input_window(focus) && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.file_view_for_input(focus).is_some())){
+        if let Some(pane)=pane.as_mut(){pane.layout(bounds);}
+        return;
+    }
     let snapshot=ViewSnapshot::capture(slot);
     let identity=snapshot.as_ref().map(|snapshot|snapshot.identity.clone());
     // The 100 ms supervision timer must not continuously enter Shell to fetch
@@ -325,7 +358,7 @@ mod lifecycle_tests {
         fs::create_dir_all(&root)?;
         let workspace=root.join(format!("preview-exit-test-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&workspace)?;
-        let request=Request{text_percent:100,parent:std::process::id(),owner:0,path:root.join("selected-document.txt"),
+        let request=Request{rename_key:default_rename_key(),text_percent:100,parent:std::process::id(),owner:0,path:root.join("selected-document.txt"),
             provider:PreviewProviderPreference::System,dark:false,hover:false,generation:1,close:false,
             embedded:embedded.then_some([0,0,200,200])};
         write_json(&workspace.join("request.json"),&request)?;

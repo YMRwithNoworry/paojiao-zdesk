@@ -95,6 +95,8 @@ pub(crate) fn shortcuts(owner:HWND,profile:&Path,body:&str)->Result<()>{
     show(owner,profile,Kind::Shortcuts,shortcut_body(profile, body)?).map(|_|())
 }
 fn shortcut_body(profile:&Path, body:&str)->Result<String>{
+    let shortcuts=crate::storage::load(profile)?.ui.local_shortcuts;
+    let body=crate::window::local_keys::help_with_bindings(body,&shortcuts);
     let prefs=crate::quick_search::control::load(profile)?.preferences;
     Ok(zsdesk_core::tr_format!("{body}\n\n全局搜索\n{} 打开快速搜索（{}）" , prefs.hotkey, if prefs.enabled{zsdesk_core::i18n::text("已启用")}else{zsdesk_core::i18n::text("未启用")}, body=body))
 }

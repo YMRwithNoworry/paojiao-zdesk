@@ -255,7 +255,7 @@ impl WindowState {
         }
         if let Some((start, initial)) = self.preview_resize {
             let pixels = i64::from(initial + start - p.x);
-            self.session.ui.preview_width = Some((pixels * 96 / i64::from(self.interface_dpi())).clamp(120,1600) as i32);
+            self.session.ui.preview_width = Some((pixels * 96 / i64::from(self.interface_dpi())).clamp(120,32767) as i32);
             self.relayout();
             self.position_children();
             self.invalidate();
@@ -859,7 +859,7 @@ impl WindowState {
                 Err(error)=>self.show_message(error.to_string()),
             },
             Some("diagnostics")=>if let Err(error)=diagnostics::show(self.hwnd){self.show_message(zsdesk_core::tr_format!("无法打开诊断日志：{error}", error=error));},
-            Some("quick-search-shortcut") => match crate::quick_search::shortcut::edit(self.hwnd,&self.config_path) {
+            Some("quick-search-shortcut" | "shortcuts-global") => match crate::quick_search::shortcut::edit(self.hwnd,&self.config_path) {
                 Ok(Some(message))=>self.show_message(message), Err(error)=>self.show_message(error.to_string()), _=>{}
             },
             Some("system-text-size")=>{

@@ -44,6 +44,7 @@ required-features = []
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem","Win32_UI_Controls_Dialogs"] }
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
+  "Data_Pdf", "Graphics_Imaging", "Storage_Streams",
   "Win32_Foundation",
   "Win32_Media_MediaFoundation",
   "Win32_Networking_WinHttp",

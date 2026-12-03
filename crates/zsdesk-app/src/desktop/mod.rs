@@ -8,6 +8,7 @@
 //! process or its desktop thread exits unexpectedly.
 
 mod fence;
+mod inventory;
 mod host;
 mod menu_worker;
 mod return_to_desktop;
@@ -514,7 +515,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     h.release_idle_graphics();
                 }
                 if wp.0 == TIMER_SAVE { h.save_now(); }
-                if wp.0 == TIMER_DESKTOP { let _ = unsafe { KillTimer(Some(h.hwnd), TIMER_DESKTOP) }; h.refresh_desktop(); }
+                if wp.0 == TIMER_DESKTOP { let _ = unsafe { KillTimer(Some(h.hwnd), TIMER_DESKTOP) }; h.queue_inventory(None); }
+                if wp.0 == protocol::HostTimer::Inventory as usize {h.poll_inventory();}
                 if wp.0 == TIMER_ICONS { let _ = unsafe { KillTimer(Some(h.hwnd), TIMER_ICONS) }; h.icons_ready(); }
             });
             // Busy with a modal operation: try again shortly.
@@ -679,7 +681,7 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER if wp.0 == TIMER_AUTOSCROLL => { with_host(|h| h.rubber_autoscroll(id)); return LRESULT(0); }
         WM_TIMER if wp.0 == TIMER_FOLDER => {
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_FOLDER) };
-            if with_host(|h| h.refresh_folder(id)).is_none() { unsafe { SetTimer(Some(hwnd), TIMER_FOLDER, 500, None); } }
+            if with_host(|h| h.queue_inventory(Some(id))).is_none() { unsafe { SetTimer(Some(hwnd), TIMER_FOLDER, 500, None); } }
             return LRESULT(0);
         }
         WM_RENAME_DONE => {

@@ -335,6 +335,8 @@ pub struct DesktopHost {
     pub fences: Vec<FenceWin>,
     cut_paths: HashSet<String>,
     desktop_entries: Vec<ShellEntry>,
+    inventory:super::inventory::Queue,
+    desktop_inventory:super::inventory::Queue,
     #[cfg(test)] pub(super) desktop_test_entries:Option<Vec<ShellEntry>>,
     pub gfx: Gfx,
     icons: HashMap<IconKey, IconSlot>,
@@ -383,7 +385,7 @@ impl DesktopHost {
             "icon_worker_tests::native_icon_worker_entry".into(),"--exact".into(),"--ignored".into(),"--nocapture".into()]).ok();
         let loader = IconLoader::spawn(hwnd, WM_ICON_READY);
         let taskbar_created = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
-        let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), #[cfg(test)]desktop_test_entries:None,gfx,
+        let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), inventory:Default::default(), desktop_inventory:Default::default(), #[cfg(test)]desktop_test_entries:None,gfx,
             cut_paths:HashSet::new(),icons: HashMap::new(), icon_clock: 0,icon_batches:0,icon_repaint_requests:0, next_icon_request: 1, icon_content_active: false, shutting_down: false, desktop_anchor: None, desktop_exposed:false,
             loader, desktop_notify: None, guard: None, pending: Vec::new(), known: HashSet::new(),desktop_snapshot_initialized:false, menu_input_started:None,
             modal_holds:HashMap::new(),pending_menu:None,incoming_drag:None,drag_geometry:Vec::new(),drag_anchor:None,last_drop:None,last_drop_route:None,
@@ -422,6 +424,8 @@ impl DesktopHost {
     pub fn shutdown(&mut self) {
         if self.shutting_down { return; }
         self.shutting_down = true;
+        self.inventory=Default::default();
+        self.desktop_inventory=Default::default();
         self.loader.shutdown();
         self.icons.clear();
         self.gfx.release_device_resources();
@@ -529,7 +533,7 @@ impl DesktopHost {
         self.register_desktop_notify();
         self.refresh_desktop();
         self.sync_windows();
-        for id in self.config.fences.iter().filter(|f| !f.is_desktop()).map(|f| f.id).collect::<Vec<_>>() { self.refresh_folder(id); }
+        for id in self.config.fences.iter().filter(|f| !f.is_desktop()).map(|f| f.id).collect::<Vec<_>>() { self.queue_inventory(Some(id)); }
         self.render_all();
     }
 
@@ -654,7 +658,7 @@ impl DesktopHost {
                 f.browse = None;
             }
             self.save_now();
-            self.refresh_folder(id);
+            self.load_folder_contents(id);
             self.render(id);
             return;
         }
@@ -679,7 +683,7 @@ impl DesktopHost {
         self.config.fences.push(fence);
         self.save_now();
         self.sync_windows();
-        self.refresh_folder(id);
+        self.load_folder_contents(id);
         self.render(id);
     }
 
@@ -760,7 +764,7 @@ impl DesktopHost {
         for i in 0..self.config.fences.len() {
             let id = self.config.fences[i].id;
             if self.config.fences[i].is_desktop() { continue; }
-            if self.fences.iter().find(|w| w.id == id).is_some_and(|w| w.entries.is_empty() && w.notify.is_none()) { self.refresh_folder(id); }
+            if self.fences.iter().find(|w| w.id == id).is_some_and(|w| w.entries.is_empty() && w.notify.is_none()) && !self.inventory.contains(Some(id)) { self.queue_inventory(Some(id)); }
         }
         self.apply_visibility();
     }
@@ -887,7 +891,7 @@ impl DesktopHost {
         let id = self.config.take_id();
         self.config.add_tab(to, Fence::new(id, zsdesk_core::model::explorer::path_title(&path), FenceSource::Folder { root: path }, Placement::default()));
         self.after_new_tab(previous, id);
-        self.refresh_folder(id);
+        self.load_folder_contents(id);
         self.render(id);
     }
 
@@ -1246,7 +1250,8 @@ impl DesktopHost {
     }
 
     pub fn icons_ready(&mut self) {
-        let ready = self.loader.take_ready();
+        let (ready,more)=self.loader.take_batch(8);
+        if more {unsafe{SetTimer(Some(self.hwnd),TIMER_ICONS,16,None);}}
         let mut changed=HashSet::new();
         if !ready.is_empty(){self.icon_batches=self.icon_batches.wrapping_add(1);}
         for result in ready {
@@ -1388,19 +1393,10 @@ impl DesktopHost {
     }
 
     fn refresh_desktop_entries(&mut self) {
+        self.desktop_inventory.invalidate(None);
         #[cfg(test)]{self.desktop_entries=self.desktop_test_entries.clone().unwrap_or_else(desktop::enumerate_desktop);}
         #[cfg(not(test))]{self.desktop_entries = desktop::enumerate_desktop();}
-        let mut known: HashSet<String> = self.desktop_entries.iter().map(|e| e.key.to_lowercase()).collect();
-        for key in self.config.restorable_desktop_members() {
-            if known.contains(&key.to_lowercase()) { continue; }
-            if let Some(entry) = desktop::entry_from_parsing_name(key) {
-                if let Some(existing) = self.desktop_entries.iter_mut().find(|e| e.pidl == entry.pidl) {
-                    known.remove(&existing.key.to_lowercase());
-                    existing.key = key.clone();
-                    known.insert(key.to_lowercase());
-                } else if known.insert(entry.key.to_lowercase()) { self.desktop_entries.push(entry); }
-            }
-        }
+        super::inventory::restore_members(&mut self.desktop_entries,self.config.restorable_desktop_members());
     }
 
     /// Re-reads desktop items and distributes them into desktop fences.
@@ -1586,11 +1582,67 @@ impl DesktopHost {
         self.repair_layer();Ok(planned.len())
     }
 
+    fn load_folder_contents(&mut self,id:u64){
+        let Some(path)=self.config.fence(id).and_then(|f|f.folder()).cloned()else{return;};
+        let Some(index)=self.win_index(id)else{return;};
+        let window=&mut self.fences[index];
+        // A different directory must never inherit an actionable row from the old path.
+        if window.notify_path.as_ref()!=Some(&path){
+            window.advance_operation_epoch();
+            window.notify=None;
+            window.notify_path=None;
+            window.entries.clear();
+            window.selection.clear();
+            window.focus=None;window.anchor=None;window.scroll=0;
+            window.message=Some(zsdesk_core::i18n::text("正在读取文件夹…").into());
+            self.render(id);
+        }
+        self.queue_inventory(Some(id));
+    }
+
+    pub(super) fn queue_inventory(&mut self,id:Option<u64>){
+        use super::inventory::Source;
+        let source=match id{
+            None=>Source::Desktop(self.config.restorable_desktop_members().cloned().collect()),
+            Some(id)=>{
+                let Some(path)=self.config.fence(id).and_then(|f|f.folder()).cloned()else{return;};
+                Source::Folder(id,path)
+            }
+        };
+        let idle=self.inventory.idle()&&self.desktop_inventory.idle();
+        if id.is_none(){self.desktop_inventory.request(source);}else{self.inventory.request(source);}
+        if idle{unsafe{SetTimer(Some(self.hwnd),super::protocol::HostTimer::Inventory as usize,30,None);}}
+    }
+
+    pub(super) fn poll_inventory(&mut self){
+        use super::inventory::Source;
+        for (source,result) in [self.desktop_inventory.poll(),self.inventory.poll()].into_iter().flatten(){
+            match source {
+                Source::Desktop(_) => if let Ok(entries)=result{
+                    // Ignore duplicate change notifications without rebuilding every visible fence.
+                    if self.desktop_entries!=entries{
+                        self.desktop_entries=entries;
+                        self.redistribute_desktop_entries();
+                    }
+                },
+                Source::Folder(id,path)=>if self.config.fence(id).and_then(|f|f.folder())==Some(&path){
+                    self.apply_folder_inventory(id,path,result);
+                }
+            }
+        }
+        if self.inventory.idle() && self.desktop_inventory.idle(){let _=unsafe{KillTimer(Some(self.hwnd),super::protocol::HostTimer::Inventory as usize)};}
+    }
+
     pub fn refresh_folder(&mut self, id: u64) {
-        let Some(fence) = self.config.fence(id).cloned() else { return };
-        let Some(path) = fence.folder().cloned() else { return };
-        let Some(index) = self.win_index(id) else { return };
-        let result = desktop::enumerate_folder(&path);
+        self.inventory.invalidate(Some(id));
+        let Some(path)=self.config.fence(id).and_then(|f|f.folder()).cloned()else{return;};
+        let result=desktop::enumerate_folder(&path).map_err(|_|());
+        self.apply_folder_inventory(id,path,result);
+    }
+
+    fn apply_folder_inventory(&mut self,id:u64,path:PathBuf,result:Result<Vec<ShellEntry>,()>){
+        let Some(fence)=self.config.fence(id).cloned()else{return;};
+        let Some(index)=self.win_index(id)else{return;};
         let win = &mut self.fences[index];
         let path_changed = win.notify_path.as_ref() != Some(&path);
         if path_changed{win.advance_operation_epoch();}
@@ -1623,7 +1675,8 @@ impl DesktopHost {
             win.anchor = anchor_key.and_then(|key| win.entries.iter().position(|e| e.key == key));
             win.clamp_scroll(&fence);
         }
-        if path_changed || win.notify.is_none() {
+        let subscribing=path_changed || win.notify.is_none();
+        if subscribing {
             win.notify = pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(path.clone()))
                 .and_then(|p| ChangeNotify::register(win.hwnd, WM_FOLDER_CHANGED, &[p], false));
             win.notify_path = Some(path);
@@ -1634,7 +1687,10 @@ impl DesktopHost {
             geometry.cells.visible(geometry.content).any(|(i, cell)| cell.cell.bottom() >= geometry.content.y && cell.cell.y <= geometry.content.bottom()
                 && win.entries.get(i).is_some_and(|e| !self.icons.contains_key(&(e.key.clone(), px))))
         } else { false };
+        let catch_up=subscribing && win.notify.is_some();
         if changed || missing_visible_icon { self.render(id); }
+        // Catch changes between the initial enumeration and subscription.
+        if catch_up {self.queue_inventory(Some(id));}
     }
 
     pub fn rename_notified(&mut self, old: &str, new: &str) {
@@ -2159,7 +2215,7 @@ impl DesktopHost {
             VK_RETURN => if let Some(f) = selected_focus_index(win) { return After::Open { fence: id, index: f, explorer: ctrl }; },
             VK_DELETE => return After::Verb { fence: id, verb: "delete", background: false },
             VK_F2 => if let Some(f) = selected_focus_index(win) { let key = win.entries[f].key.clone(); self.begin_rename(id, RenameTarget::Item(key)); },
-            VK_F5 => if fence.is_desktop() { self.refresh_desktop(); } else { self.refresh_folder(id); },
+            VK_F5 => self.queue_inventory((!fence.is_desktop()).then_some(id)),
             VK_ESCAPE => { win.change_selection(SelectionChange::Clear); self.render(id); }
             VK_BACK => if fence.browse.is_some() { self.browse_up(id); },
             _ if ctrl && !alt && k == VK_A => { win.change_selection(if shift { SelectionChange::Invert } else { SelectionChange::All }); self.render(id); }
@@ -2233,7 +2289,7 @@ impl DesktopHost {
             fence.browse = parent.filter(|p| p.starts_with(&root) && p != &root);
             if let Some(index) = self.win_index(id) { self.fences[index].scroll = 0; self.fences[index].selection.clear(); }
             self.schedule_save();
-            self.refresh_folder(id);
+            self.load_folder_contents(id);
         }
     }
 
@@ -2242,7 +2298,7 @@ impl DesktopHost {
         fence.browse = Some(path);
         if let Some(index) = self.win_index(id) { self.fences[index].scroll = 0; self.fences[index].selection.clear(); self.fences[index].focus = None; }
         self.schedule_save();
-        self.refresh_folder(id);
+        self.load_folder_contents(id);
     }
 
     // ---- rename --------------------------------------------------------------
@@ -2473,7 +2529,7 @@ impl DesktopHost {
             "collapse" => self.toggle_collapse(fid),
             "open-explorer" => if let Some(path) = self.config.fence(fid).and_then(|f| f.folder().cloned()) { self.open_in_explorer(&path); },
             "browse-up" => self.browse_up(fid),
-            "refresh" => self.refresh_folder(fid),
+            "refresh" => self.queue_inventory(self.config.fence(fid).filter(|f|!f.is_desktop()).map(|_|fid)),
             "organize" => if self.config.settings.organize { self.refresh_desktop(); self.show_all(); } else { self.organize(); },
             "restore" => self.restore_desktop(),
             "lock-all" => {
