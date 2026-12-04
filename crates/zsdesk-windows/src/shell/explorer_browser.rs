@@ -1067,7 +1067,17 @@ fn configure_results_columns(view: &IShellView, saved: &(Vec<zsdesk_core::model:
     let same=unsafe{columns.GetColumnCount(windows::Win32::UI::Shell::CM_ENUM_VISIBLE)}.is_ok_and(|count|count as usize==keys.len())
         &&unsafe{columns.GetColumns(windows::Win32::UI::Shell::CM_ENUM_VISIBLE,&mut current)}.is_ok()
         &&current.iter().zip(&keys).all(|(a,b)|a.fmtid==b.fmtid&&a.pid==b.pid);
-    if !same{let _=unsafe{columns.SetColumns(&keys)};changed=true;}changed
+    if !same{
+        let _=unsafe{columns.SetColumns(&keys)};changed=true;
+        // Explorer's results defaults truncate both name and folder; start readable.
+        let dpi=unsafe{view.GetWindow()}.ok().map(|w|unsafe{windows::Win32::UI::HiDpi::GetDpiForWindow(w)}).filter(|d|*d>0).unwrap_or(96);
+        for (key,width) in keys.iter().zip([280u32,360,150,90]) {
+            let info=windows::Win32::UI::Shell::CM_COLUMNINFO{cbSize:std::mem::size_of::<windows::Win32::UI::Shell::CM_COLUMNINFO>() as u32,
+                dwMask:windows::Win32::UI::Shell::CM_MASK_WIDTH.0 as u32,uWidth:width*dpi/96,..Default::default()};
+            let _=unsafe{columns.SetColumnInfo(key,&info)};
+        }
+    }
+    changed
 }
 
 fn owned_browser_container(parent:HWND,window:HWND)->bool{
