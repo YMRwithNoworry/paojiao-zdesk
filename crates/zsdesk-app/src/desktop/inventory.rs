@@ -170,7 +170,9 @@ mod tests {
             }
         }
         let _fixture = Fixture(dir.clone());
-        std::fs::write(dir.join("test.txt"), b"snapshot")?;
+        let fixture_file = dir.join("test.txt");
+        std::fs::write(&fixture_file, b"snapshot")?;
+        let expected = fixture_file.canonicalize()?;
         let mut queue = Queue::default();
         queue.request(Source::Folder(8, dir.clone()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
@@ -180,7 +182,9 @@ mod tests {
                 assert!(result
                     .unwrap()
                     .iter()
-                    .any(|e| e.path.as_ref() == Some(&dir.join("test.txt"))));
+                    .filter_map(|e| e.path.as_ref())
+                    .filter_map(|path| path.canonicalize().ok())
+                    .any(|path| path == expected), "missing fixture {expected:?}");
                 assert!(queue.idle());
                 break;
             }
