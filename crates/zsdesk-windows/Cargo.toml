@@ -15,7 +15,7 @@ zsdesk-core = { path = "../zsdesk-core" }
 zsdesk-platform = { path = "../zsdesk-platform" }
 serde.workspace = true
 serde_json.workspace = true
-roxmltree = "0.20.0"
+roxmltree = "0.21.1"
 
 [target.'cfg(windows)'.dependencies]
 # ZIP writes use the standard Deflate level. Select its backend explicitly.

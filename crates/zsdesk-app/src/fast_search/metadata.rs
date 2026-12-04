@@ -1,5 +1,5 @@
 //! Compact filename columns; only result rows materialize full paths.
-use std::{collections::HashMap,hash::{Hash,Hasher},ffi::{OsStr,OsString},os::windows::ffi::{OsStrExt,OsStringExt},path::{Path,PathBuf}};
+use std::{borrow::Cow,collections::HashMap,hash::{Hash,Hasher},ffi::{OsStr,OsString},os::windows::ffi::{OsStrExt,OsStringExt},path::{Path,PathBuf}};
 use anyhow::{Result,ensure,Context};
 pub const NONE:u32=u32::MAX;
 pub const DIRECTORY:u8=1;
@@ -44,7 +44,9 @@ impl VolumeIndex {
 
 #[derive(Default)]
 pub struct Names {
-    // Names that already equal the search spelling reuse its bytes.
+    // Names that already equal the search spelling reuse its bytes. ASCII names
+    // that differ only in case keep one bit per byte instead of a second copy;
+    // their end offset carries CASE_MASK.
     originals: Vec<u8>,
     original_ends: Vec<u32>,
     pub folded: String,
@@ -52,6 +54,7 @@ pub struct Names {
     // Snapshot queries use only the packed columns. Allocate the mutation table on the first journal edit.
     slots: Vec<u32>,
 }
+const CASE_MASK:u32=1<<31;
 impl Names {
     pub fn new() -> Self { Self { folded_starts:vec![0], ..Default::default() } }
     pub fn len(&self) -> usize { self.original_ends.len() }
@@ -59,14 +62,33 @@ impl Names {
         let id=id as usize;
         &self.folded[self.folded_starts[id] as usize..self.folded_starts[id+1] as usize]
     }
-    pub fn get(&self,id:u32) -> &OsStr {
+    fn original(&self,id:u32) -> (&[u8],bool) {
         let i=id as usize;
-        let start=i.checked_sub(1).map_or(0,|prev|self.original_ends[prev]) as usize;
-        let raw=&self.originals[start..self.original_ends[i] as usize];
-        if raw.is_empty() { return OsStr::new(self.folded(id)); }
+        let start=i.checked_sub(1).map_or(0,|prev|self.original_ends[prev]&!CASE_MASK) as usize;
+        let end=self.original_ends[i];
+        (&self.originals[start..(end&!CASE_MASK) as usize],end&CASE_MASK!=0)
+    }
+    pub fn get(&self,id:u32) -> Cow<'_,OsStr> {
+        let (raw,mask)=self.original(id);
+        if mask {
+            let mut bytes=self.folded(id).as_bytes().to_vec();
+            for (at,byte) in bytes.iter_mut().enumerate(){if raw[at/8]&(1<<(at%8))!=0{*byte=byte.to_ascii_uppercase();}}
+            // ASCII bytes stay valid in every encoding OsStr accepts.
+            return Cow::Owned(unsafe { OsString::from_encoded_bytes_unchecked(bytes) });
+        }
+        if raw.is_empty() { return Cow::Borrowed(OsStr::new(self.folded(id))); }
         // Every complete slice was copied from one OsStr::as_encoded_bytes in
         // this process. On-disk UTF-16 is converted through OsString::from_wide.
-        unsafe { OsStr::from_encoded_bytes_unchecked(raw) }
+        Cow::Borrowed(unsafe { OsStr::from_encoded_bytes_unchecked(raw) })
+    }
+    /// Compares a stored name with `name` without materializing case-masked spellings.
+    pub fn equals(&self,id:u32,name:&OsStr) -> bool {
+        let (raw,mask)=self.original(id);
+        let bytes=name.as_encoded_bytes();
+        if !mask {return if raw.is_empty(){bytes==self.folded(id).as_bytes()}else{bytes==raw};}
+        let folded=self.folded(id).as_bytes();
+        bytes.len()==folded.len()&&bytes.iter().zip(folded).enumerate().all(|(at,(b,f))|
+            *b==if raw[at/8]&(1<<(at%8))!=0{f.to_ascii_uppercase()}else{*f})
     }
     fn hash(name:&OsStr)->u64 {
         let mut hash=std::collections::hash_map::DefaultHasher::new();name.hash(&mut hash);hash.finish()
@@ -79,7 +101,7 @@ impl Names {
         slots.try_reserve_exact(size)?;
         slots.resize(size,NONE);
         for id in 0..self.len() as u32 {
-            let mut at=Self::hash(self.get(id)) as usize & (size-1);
+            let mut at=Self::hash(&self.get(id)) as usize & (size-1);
             while slots[at]!=NONE {at=(at+1)&(size-1);}
             slots[at]=id;
         }
@@ -88,12 +110,19 @@ impl Names {
     }
     fn push_original(&mut self,name:&OsStr,folded:&str)->Result<()> {
         let bytes=name.as_encoded_bytes();
+        let mut flag=0;
         if bytes!=folded.as_bytes() {
-            ensure!(self.originals.len()+bytes.len()<u32::MAX as usize,"文件名索引超出容量");
-            reserve_column(&mut self.originals,bytes.len())?;
-            self.originals.extend_from_slice(bytes);
+            let mask=bytes.is_ascii()&&bytes.len()==folded.len()&&bytes.eq_ignore_ascii_case(folded.as_bytes());
+            let length=if mask{bytes.len().div_ceil(8)}else{bytes.len()};
+            ensure!(self.originals.len()+length<CASE_MASK as usize,"文件名索引超出容量");
+            reserve_column(&mut self.originals,length)?;
+            if mask {
+                let start=self.originals.len();self.originals.resize(start+length,0);
+                for (at,byte) in bytes.iter().enumerate(){if byte.is_ascii_uppercase(){self.originals[start+at/8]|=1<<(at%8);}}
+                flag=CASE_MASK;
+            } else {self.originals.extend_from_slice(bytes);}
         }
-        self.original_ends.push(self.originals.len() as u32);
+        self.original_ends.push(self.originals.len() as u32|flag);
         Ok(())
     }
     pub fn intern(&mut self,name:&OsStr)->Result<u32>{
@@ -102,7 +131,7 @@ impl Names {
         let mut at=Self::hash(name) as usize & mask;
         while self.slots[at]!=NONE {
             let id=self.slots[at];
-            if self.get(id)==name {return Ok(id);}
+            if self.equals(id,name) {return Ok(id);}
             at=(at+1)&mask;
         }
         let count=name.encode_wide().count();
@@ -286,7 +315,7 @@ impl Index {
                 self.name[row as usize]=name_id;self.flags[row as usize]=flags;return Ok(row);
             }
         }
-        if let Some(row)=self.rows_for_id(id).into_iter().find(|row|self.parent[*row as usize]==parent&&self.names.get(self.name[*row as usize])==name){
+        if let Some(row)=self.rows_for_id(id).into_iter().find(|row|self.parent[*row as usize]==parent&&self.names.equals(self.name[*row as usize],name)){
             if self.is_dir(row)==(flags&DIRECTORY!=0){self.flags[row as usize]=flags;return Ok(row);}
             let replacement=self.append(id,parent,name,flags)?;self.delete(row);return Ok(replacement);
         }
@@ -313,7 +342,7 @@ impl Index {
     }
     pub fn path(&self,root:&Path,row:u32)->Option<PathBuf>{
         if row==0{return Some(root.into());}let mut names=Vec::new();let mut at=row;
-        for _ in 0..1024{if at==0{let mut path=root.to_path_buf();for name in names.into_iter().rev(){path.push(self.names.get(name));}return Some(path);}
+        for _ in 0..1024{if at==0{let mut path=root.to_path_buf();for name in names.into_iter().rev(){path.push(&*self.names.get(name));}return Some(path);}
             if !self.live(at){return None;}names.push(self.name[at as usize]);at=self.parent[at as usize];if at==NONE{return None;}}None
     }
     pub fn set_attributes(&mut self,row:u32,size:Option<u64>,modified:Option<u64>){if let Some(attrs)=&mut self.attributes{attrs.size[row as usize]=size.unwrap_or(UNKNOWN);attrs.modified[row as usize]=modified.unwrap_or(UNKNOWN);}}
@@ -337,7 +366,7 @@ impl Index {
         let keep:Vec<_>=(0..first).chain((first.saturating_add(1)..end).filter(|row|self.searchable(*row))).collect();
         let mut remap=vec![NONE;self.len()];for (next,old) in keep.iter().enumerate(){remap[*old as usize]=next as u32;}
         let mut names=Names::new();let mut name_ids=Vec::with_capacity(keep.len());
-        for row in &keep{name_ids.push(names.intern(self.names.get(self.name[*row as usize]))?);}
+        for row in &keep{name_ids.push(names.intern(&self.names.get(self.name[*row as usize]))?);}
         for (next,old) in keep.iter().enumerate(){let old=*old as usize;self.ids[next]=self.ids[old];self.flags[next]=self.flags[old];
             self.parent[next]=self.parent.get(old).filter(|p|**p!=NONE).map_or(NONE,|p|remap[*p as usize]);
             if let Some(attrs)=&mut self.attributes{attrs.size[next]=attrs.size[old];attrs.modified[next]=attrs.modified[old];}}
@@ -378,6 +407,18 @@ pub fn excluded_name(name:&str)->bool{matches!(name,".git"|".hg"|".svn"|"node_mo
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn case_masked_names_round_trip_and_stay_distinct(){
+        let words=["abc","ABC","Abc","aBC","Program Files","WINDOWS","x","X","ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.TXT","中文A.txt","Straße","KELVIN\u{212A}","a.B.c"];
+        let mut names=Names::new();let ids:Vec<_>=words.iter().map(|w|names.intern(OsStr::new(w)).unwrap()).collect();
+        for (w,id) in words.iter().zip(&ids){
+            assert_eq!(&*names.get(*id),OsStr::new(w));assert!(names.equals(*id,OsStr::new(w)));
+            assert_eq!(names.folded(*id),w.to_lowercase());assert_eq!(names.intern(OsStr::new(w)).unwrap(),*id);
+            for (other,oid) in words.iter().zip(&ids){if oid!=id{assert!(!names.equals(*id,OsStr::new(other)),"{w} vs {other}");}}
+        }
+        let distinct:std::collections::HashSet<_>=ids.iter().collect();assert_eq!(distinct.len(),words.len());
+        let long="A".repeat(200);let id=names.intern(OsStr::new(&long)).unwrap();
+        assert_eq!(&*names.get(id),OsStr::new(&long));assert!(names.originals.len()<200);
+    }
     #[test]fn incremental_changes_keep_compacted_memory_bounded(){
         for metadata in [false,true]{
             let mut index=Index::new(5,metadata);index.begin_build();

@@ -364,6 +364,7 @@ fn parse_manifest(text: &str, family: &str, full_name: &str) -> (Vec<Registratio
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: MAX_XML_NODES,
+            entity_resolver: None,
         },
     ) {
         Ok(document) => document,

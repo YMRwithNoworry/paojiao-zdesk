@@ -339,8 +339,8 @@ cargo build --release --locked -p zsdesk-app --no-default-features --features de
 ```
 
 打包器验证程序版本与 feature 身份，生成文件哈希清单，移除本机编译路径信息；
-已有发行目录不会被静默覆盖。`-Editions full,desktop` 可选择部分版本，
-`-RuntimeDir` 可指定 Visual Studio Redist 下的 CRT 目录。
+已有发行目录不会被静默覆盖。`-Editions full,desktop` 可选择部分版本。
+C/C++ 运行库静态链接进 ZSDesk.exe，发行包不再附带 msvcp140/vcruntime140 DLL。
 
 项目代码使用 [MIT](../LICENSE)；ZSUI 使用 MPL-2.0，MinHook 使用 BSD-2-Clause。
 其余组件声明见 [packaging/licenses/NOTICE.txt](../packaging/licenses/NOTICE.txt)。
