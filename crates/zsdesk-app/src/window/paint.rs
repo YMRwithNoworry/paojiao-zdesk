@@ -388,6 +388,7 @@ impl WindowState {
                 CommandId::Cut | CommandId::Copy | CommandId::Rename | CommandId::Delete | CommandId::Share => selected,
                 CommandId::ExtractHere => selected && self.current_location().as_path().is_some(),
                 CommandId::Paste => can_paste,
+                CommandId::Custom(index) => self.custom_command_enabled(*index as usize, selected),
                 _ => true,
             };
             let hit = Hit::Command(*id);
@@ -400,13 +401,26 @@ impl WindowState {
                 let side=self.sf(16.0).min(bounds.h).min(bounds.w);
                 let icon=RectF::new((bounds.x+(bounds.w-side)/2.).round(),(bounds.y+(bounds.h-side)/2.).round(),side,side);
                 let accent=if enabled {c(p.accent)} else {color};
-                zsdesk_windows::shell::menu::paint_command_icon(cv,icon,id.preference(),color,accent,c(p.layer));
+                match (id, id.preference()) {
+                    (CommandId::Custom(index), _) => {
+                        let key = self.session.ui.command_bar.custom.get(*index as usize).map_or("", |custom| custom.icon.as_str());
+                        zsdesk_windows::shell::menu::paint_custom_command_icon(cv,icon,key,color,accent,c(p.layer));
+                    }
+                    (_, Some(item)) => zsdesk_windows::shell::menu::paint_command_icon(cv,icon,item,color,accent,c(p.layer)),
+                    _ => {}
+                }
             };
             if l.compact_commands {
                 draw_icon(r);
                 continue;
             }
-            match id.label() {
+            let label = match id {
+                CommandId::Custom(index) => self.session.ui.command_bar.custom.get(*index as usize)
+                    .filter(|custom| custom.show_label && !custom.name.trim().is_empty()).map(|custom| custom.name.trim())
+                    .filter(|_| rect.width > self.s(40)),
+                _ => id.label(),
+            };
+            match label {
                 None => draw_icon(r),
                 Some(label) => {
                     let icon = RectF::new(r.x + self.sf(8.0), r.y, self.sf(20.0), r.h);
@@ -609,6 +623,13 @@ impl WindowState {
         } else {
             self.bookmark_order.iter().map(|&i| width(&self.session.bookmarks[i].display_name)).collect()
         };
+        // Custom command buttons: icon (8 + 20 + 6) + label + 10, at most 180 DIP.
+        let padding = self.s(8 + 20 + 6 + 10);
+        let max_width = self.s(180);
+        self.custom_command_widths = self.session.ui.command_bar.custom.iter().map(|custom| {
+            let name = custom.name.trim();
+            if !custom.show_label || name.is_empty() { 0 } else { (gfx.measure(name, &style, 600.0).0.ceil() as i32 + padding).min(max_width) }
+        }).collect();
     }
 }
 

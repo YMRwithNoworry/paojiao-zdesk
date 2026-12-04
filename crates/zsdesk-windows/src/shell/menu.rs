@@ -74,7 +74,7 @@ mod menu_catalog;
 pub use menu_catalog::{MenuCatalogItem,catalog_item_hidden};
 #[path="drawn_menu.rs"]
 mod drawn_menu;
-pub use drawn_menu::paint_command_icon;
+pub use drawn_menu::{paint_command_icon,paint_custom_command_icon};
 #[path="menu_target.rs"]
 mod menu_target;
 pub use menu_target::ViewMenuTarget;

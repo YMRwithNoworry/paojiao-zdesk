@@ -226,6 +226,7 @@ impl WindowState {
                     } else { (String::new(), LayoutRect::default()) },
                 }
             }
+            Hit::Command(CommandId::Custom(index)) => (self.custom_command_tooltip(index as usize), self.layout.command_rect(CommandId::Custom(index)).unwrap_or_default()),
             Hit::Command(id) => (id.tooltip().into(), self.layout.command_rect(id).unwrap_or_default()),
             Hit::BookmarkOverflow=>(zsdesk_core::i18n::text("Ctrl+D 收藏当前目录，也可拖入文件夹").into(),self.layout.bookmark_overflow),
             Hit::Bookmark(i) => (self.bookmark_index(i).and_then(|index|self.session.bookmarks.get(index)).map(|b|if b.is_folder{if self.session.ui.bookmark_display==zsdesk_core::model::explorer::BookmarkDisplay::Categories{b.display_name.clone()}else{zsdesk_core::tr_format!("{}：点击展开或折叠，拖入项目可分类", b.display_name)}}else{b.target.address()}).unwrap_or_default(), self.layout.bookmarks.get(i).copied().unwrap_or_default()),
@@ -468,6 +469,7 @@ impl WindowState {
             Hit::Tab(i) | Hit::TabClose(i) => unsafe { self.tab_menu(i) },
             Hit::Bookmark(i) => unsafe { self.bookmark_menu(i) },
             Hit::BookmarksBar | Hit::BookmarkOverflow => unsafe { self.bookmarks_bar_menu() },
+            Hit::Command(id) => self.command_bar_menu(id),
             Hit::Address => {
                 let target = match self.crumb_at(p.x, p.y) { Some(CrumbPart::Crumb(i)) => self.crumbs[i].location.clone(), _ => self.current_location().clone() };
                 let spec = menus::menu(vec![
@@ -562,6 +564,7 @@ impl WindowState {
             CommandId::More => unsafe { self.more_menu() },
             CommandId::DetailsPane => unsafe { self.execute(Command::ToggleDetails) },
             CommandId::PreviewPane => unsafe { self.execute(Command::TogglePreview) },
+            CommandId::Custom(index) => self.run_custom_command(index as usize),
         }
         self.focus_view();
     }
@@ -906,6 +909,7 @@ impl WindowState {
                     Ok(None)=>{},Err(error)=>self.show_message(error.to_string()),
                 }
             },
+            Some(id) if id.starts_with("custom-command-") => self.custom_command_action(&id["custom-command-".len()..]),
             Some(id) if id.starts_with("appearance-") => if crate::edition::THEMED || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); },
             Some(id) if id.starts_with("context-menu-") || id.starts_with("context-action-") => {
                 if menus::apply_context_menu_setting(&mut self.session.ui.context_menu,id){
@@ -975,7 +979,7 @@ impl WindowState {
     }
 
     /// Applies an interface preference chosen in ≡ and refreshes what it affects.
-    fn publish_input_preferences(&self){
+    pub(super) fn publish_input_preferences(&self){
         struct Target{pid:u32,key:Vec<u16>}
         unsafe extern "system" fn each(window:HWND,parameter:LPARAM)->windows::core::BOOL{
             let target=unsafe{&*(parameter.0 as*const Target)};let mut pid=0;

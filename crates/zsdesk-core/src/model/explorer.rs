@@ -231,10 +231,75 @@ impl CommandBarItem {
 pub struct CommandBarPreferences {
     pub visible: bool,
     pub hidden_items: Vec<CommandBarItem>,
+    /// User-defined buttons, shown in their own group before "More".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomCommand>,
 }
 
 impl Default for CommandBarPreferences {
-    fn default() -> Self { Self { visible: true, hidden_items: Vec::new() } }
+    fn default() -> Self { Self { visible: true, hidden_items: Vec::new(), custom: Vec::new() } }
+}
+
+/// Built-in outline icons for custom command buttons: (key, Chinese label).
+pub const CUSTOM_COMMAND_ICONS: &[(&str, &str)] = &[
+    ("terminal", "终端"), ("code", "代码"), ("sparkle", "AI / 星光"), ("robot", "机器人"),
+    ("play", "运行"), ("bolt", "闪电"), ("gear", "齿轮"), ("wrench", "工具"),
+    ("git", "Git 分支"), ("package", "包 / 构建"), ("globe", "网页"), ("bug", "调试"),
+    ("script", "脚本"), ("star", "星标"), ("folder", "文件夹"), ("rocket", "发布"),
+];
+
+/// Shell that interprets a custom command line.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomCommandShell { #[default] PowerShell, WindowsPowerShell, Cmd }
+
+/// How the command's process is presented.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomCommandWindow {
+    /// New console window that stays open afterwards (interactive tools such as codex).
+    #[default]
+    KeepOpen,
+    /// New console window that closes when the command exits.
+    CloseOnExit,
+    /// No window; output is discarded.
+    Hidden,
+}
+
+/// A command-bar button that runs a shell command in the current folder.
+/// `command` may contain variables such as `{dir}`, `{file}` and `{files}`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomCommand {
+    pub name: String,
+    pub icon: String,
+    pub command: String,
+    pub shell: CustomCommandShell,
+    pub window: CustomCommandWindow,
+    /// Show the name beside the icon when the bar has room.
+    pub show_label: bool,
+}
+
+/// Ready-made custom commands offered in the "add from template" menu:
+/// (menu id suffix, menu label, command).
+pub fn custom_command_templates() -> Vec<(&'static str, &'static str, CustomCommand)> {
+    let make = |name: &str, icon: &str, command: &str, shell: CustomCommandShell, window: CustomCommandWindow| CustomCommand {
+        name: name.into(), icon: icon.into(), command: command.into(), shell, window, show_label: true };
+    use CustomCommandShell::*; use CustomCommandWindow::*;
+    vec![
+        ("codex", "Codex（在当前文件夹打开）", make("Codex", "sparkle", "codex", PowerShell, KeepOpen)),
+        ("codex-task", "Codex 任务（运行时输入要做的事）", make("Codex 任务", "robot", "codex \"{input:要让 Codex 在这个文件夹里做什么？}\"", PowerShell, KeepOpen)),
+        ("claude", "Claude Code", make("Claude", "star", "claude", PowerShell, KeepOpen)),
+        ("vscode", "用 VS Code 打开当前文件夹", make("VS Code", "code", "code .", Cmd, Hidden)),
+        ("git-status", "Git 状态", make("Git", "git", "git status", PowerShell, KeepOpen)),
+    ]
+}
+
+impl Default for CustomCommand {
+    fn default() -> Self {
+        Self { name: String::new(), icon: "terminal".into(), command: String::new(), shell: CustomCommandShell::default(),
+            window: CustomCommandWindow::default(), show_label: true }
+    }
 }
 
 impl CommandBarPreferences {

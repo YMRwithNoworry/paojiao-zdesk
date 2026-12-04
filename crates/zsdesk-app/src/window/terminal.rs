@@ -73,7 +73,7 @@ fn executable_on_path(name: &OsStr) -> Option<PathBuf> {
         .filter(|directory| directory.is_absolute()).map(|directory| directory.join(name)).find(|path| path.is_file())
 }
 
-fn resolve(kind: TerminalKind) -> Option<PathBuf> {
+pub(super) fn resolve(kind: TerminalKind) -> Option<PathBuf> {
     if kind==TerminalKind::CommandPrompt {
         return std::env::var_os("SystemRoot").map(PathBuf::from)
             .filter(|root|root.is_absolute()).map(|root|root.join(r"System32\cmd.exe")).filter(|path|path.is_file());

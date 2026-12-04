@@ -37,16 +37,20 @@ pub fn scale(value: i32, dpi: u32) -> i32 {
 
 /// Command bar entries, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CommandId { New, NewFolder, Cut, Copy, Paste, Rename, Share, Delete, ExtractHere, Sort, View, More, PreviewPane, DetailsPane }
+pub enum CommandId { New, NewFolder, Cut, Copy, Paste, Rename, Share, Delete, ExtractHere, Sort, View, More, PreviewPane, DetailsPane,
+    /// Index into [`CommandBarPreferences::custom`].
+    Custom(u16) }
 
 impl CommandId {
-    pub const fn preference(self) -> CommandBarItem {
-        match self {
+    /// The built-in preference key; custom buttons have none.
+    pub const fn preference(self) -> Option<CommandBarItem> {
+        Some(match self {
+            Self::Custom(_) => return None,
             Self::ExtractHere => CommandBarItem::ExtractHere, Self::New => CommandBarItem::New, Self::NewFolder => CommandBarItem::NewFolder, Self::Cut => CommandBarItem::Cut, Self::Copy => CommandBarItem::Copy,
             Self::Paste => CommandBarItem::Paste, Self::Rename => CommandBarItem::Rename, Self::Share => CommandBarItem::Share,
             Self::Delete => CommandBarItem::Delete, Self::Sort => CommandBarItem::Sort, Self::View => CommandBarItem::View,
             Self::More => CommandBarItem::More, Self::PreviewPane => CommandBarItem::PreviewPane, Self::DetailsPane => CommandBarItem::DetailsPane,
-        }
+        })
     }
     /// Label shown next to the icon; icon-only buttons return `None`.
     pub fn label(self) -> Option<&'static str> {
@@ -61,6 +65,7 @@ impl CommandId {
             Self::Paste => "粘贴 (Ctrl+V)", Self::Rename => "重命名 (F2)", Self::Share => "共享",
             Self::Delete => "删除 (Del)", Self::Sort => "排序方式", Self::View => "布局和视图选项",
             Self::More => "查看更多", Self::PreviewPane => "预览窗格 (Alt+P)", Self::DetailsPane => "详细信息窗格 (Alt+Shift+P)",
+            Self::Custom(_) => "",
         })
     }
     pub const fn has_dropdown(self) -> bool { matches!(self, Self::New | Self::Sort | Self::View) }
@@ -108,6 +113,9 @@ pub struct ChromeInput<'a> {
     pub status_bar: bool,
     /// Measured chip widths in pixels (icon + text + padding).
     pub bookmark_widths: &'a [i32],
+    /// Measured custom-button widths in pixels, one per custom command; a
+    /// missing entry is drawn as an icon-only button.
+    pub custom_command_widths: &'a [i32],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -392,17 +400,27 @@ impl ChromeLayout {
 
         // Command bar: compact labels first, then wrap without losing actions.
         let cmd_y = layout.nav_row.bottom();
-        let groups: Vec<(usize, Vec<CommandId>)> = COMMAND_GROUPS.iter().enumerate().filter_map(|(index, group)| {
-            let items: Vec<CommandId> = group.iter().copied().filter(|id| input.command_bar.item_visible(id.preference())).collect();
+        let mut groups: Vec<(usize, Vec<CommandId>)> = COMMAND_GROUPS.iter().enumerate().filter_map(|(index, group)| {
+            let items: Vec<CommandId> = group.iter().copied().filter(|id| id.preference().is_none_or(|item| input.command_bar.item_visible(item))).collect();
             (!items.is_empty()).then_some((index, items))
         }).collect();
+        // Custom buttons form their own group in front of "More".
+        let custom_count = input.command_bar.custom.len().min(u16::MAX as usize);
+        if custom_count > 0 {
+            let at = groups.iter().position(|(index, _)| *index >= 3).unwrap_or(groups.len());
+            groups.insert(at, (usize::MAX - 1, (0..custom_count as u16).map(CommandId::Custom).collect()));
+        }
+        let natural = |id: CommandId| match id {
+            CommandId::Custom(i) => input.custom_command_widths.get(i as usize).copied().filter(|w| *w > 0).unwrap_or(s(40)),
+            _ => s(id.width()),
+        };
         let margin = s(12).min(width / 2);
         let limit = (width - margin).max(margin);
         let available = limit - margin;
         let gap = s(2);
         let group_gap = s(13);
         let count: usize = groups.iter().map(|(_, items)| items.len()).sum();
-        let natural_width: i32 = groups.iter().flat_map(|(_, items)| items).map(|id| s(id.width())).sum::<i32>()
+        let natural_width: i32 = groups.iter().flat_map(|(_, items)| items).map(|id| natural(*id)).sum::<i32>()
             + gap * count.saturating_sub(1) as i32 + group_gap * groups.len().saturating_sub(1) as i32;
         let compact = natural_width > available;
         layout.compact_commands = compact;
@@ -411,7 +429,7 @@ impl ChromeLayout {
         let mut cx = margin;
         if input.command_bar.visible && available > 0 {
             for (group_index, group) in &groups {
-                let button_width = |id: CommandId| if compact { s(40) } else { s(id.width()) };
+                let button_width = |id: CommandId| if compact { s(40) } else { natural(id) };
                 let first_width = button_width(group[0]).min(available);
                 let panes_on_right = *group_index == COMMAND_GROUPS.len() - 1 && !compact;
                 if panes_on_right {
@@ -697,12 +715,12 @@ pub fn format_size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    static DEFAULT_COMMAND_BAR: CommandBarPreferences = CommandBarPreferences { visible: true, hidden_items: Vec::new() };
+    static DEFAULT_COMMAND_BAR: CommandBarPreferences = CommandBarPreferences { visible: true, hidden_items: Vec::new(), custom: Vec::new() };
 
     fn input(width: i32, tabs: usize, active: usize, dpi: u32) -> ChromeInput<'static> {
         ChromeInput { tab_placement:zsdesk_core::model::explorer::TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,width, height: 800, dpi, caption_width: scale(138, dpi), caption_button: None,
             tab_count: tabs, active_tab: active, show_tab_list:true, show_tree: true, tree_width: scale(220, dpi), show_bookmarks: true,bookmarks_on_right:false,bookmark_dropdown:false,bookmarks_width:scale(210,dpi),
-            command_bar: &DEFAULT_COMMAND_BAR, status_bar: true, bookmark_widths: &[], search_panel_open: false, quick_scope: false, search_apps:false }
+            command_bar: &DEFAULT_COMMAND_BAR, status_bar: true, bookmark_widths: &[], custom_command_widths: &[], search_panel_open: false, quick_scope: false, search_apps:false }
     }
 
     #[test]
@@ -1054,9 +1072,28 @@ mod tests {
             assert_eq!(l.hit(l.command_toggle.x+1,l.command_toggle.y+1),Hit::ToggleCommandBar);
             assert!(l.search.right()<l.command_toggle.x);
         }
-        let preferences = CommandBarPreferences { visible: true, hidden_items: CommandBarItem::ALL.to_vec() };
+        let preferences = CommandBarPreferences { visible: true, hidden_items: CommandBarItem::ALL.to_vec(), custom: Vec::new() };
         let l = ChromeLayout::new(&ChromeInput { command_bar: &preferences, ..input(1400, 1, 0, 96) });
         assert!(l.command_row.is_empty());
+    }
+
+    #[test]
+    fn custom_commands_sit_between_view_and_more() {
+        use zsdesk_core::model::explorer::CustomCommand;
+        let preferences = CommandBarPreferences { custom: vec![CustomCommand::default(), CustomCommand::default()], ..Default::default() };
+        let widths = [scale(96, 96), 0];
+        let l = ChromeLayout::new(&ChromeInput { command_bar: &preferences, custom_command_widths: &widths, ..input(1600, 1, 0, 96) });
+        let view = l.command_rect(CommandId::View).unwrap();
+        let first = l.command_rect(CommandId::Custom(0)).unwrap();
+        let second = l.command_rect(CommandId::Custom(1)).unwrap();
+        let more = l.command_rect(CommandId::More).unwrap();
+        assert!(view.right() < first.x && first.right() < second.x && second.right() < more.x);
+        assert_eq!(first.width, 96);
+        assert_eq!(second.width, 40);
+        assert_eq!(l.hit(first.x + 2, first.y + 2), Hit::Command(CommandId::Custom(0)));
+        // Narrow windows keep custom buttons, icon-only.
+        let narrow = ChromeLayout::new(&ChromeInput { command_bar: &preferences, custom_command_widths: &widths, ..input(420, 1, 0, 96) });
+        assert_eq!(narrow.command_rect(CommandId::Custom(0)).unwrap().width, 40);
     }
 
     #[test]
