@@ -85,6 +85,37 @@ pub(super) fn prepare_folder(pidl:&[u8],request:&Request,events:&EventSet)->Resu
     Ok(())
 }
 
+/// Load the folder's Shell extension handlers into this speculative worker
+/// before the user's first right-click. Querying a menu only builds it: no
+/// command is tracked or invoked. The first real request otherwise pays for
+/// loading every handler DLL (hundreds of milliseconds on a typical system).
+pub(super) fn warm_extensions(owner:HWND,pidl:&[u8],request:&Request,events:&EventSet)->Result<()> {
+    use windows::Win32::System::SystemServices::{SFGAO_FOLDER,SFGAO_FILESYSTEM};
+    let deadline=Instant::now()+Duration::from_secs(3);
+    let item=zsdesk_windows::shell::pidl::item_from_pidl(pidl)?;
+    let host=BackgroundView::create(&item,request,events)?;
+    checkpoint(request,events,deadline)?;
+    if let Ok(menu)=ShellMenu::for_view(&host.view,false){let _=menu.populate(false,false);}
+    // One file and one folder cover the "*", AllFilesystemObjects, Directory
+    // and Folder handler sets. Only the first visible rows are inspected.
+    let view:IFolderView2=host.view.cast()?;
+    let count=unsafe{view.ItemCount(SVGIO_ALLVIEW)}.unwrap_or(0).min(64);
+    let (mut file,mut folder)=(false,false);
+    for index in 0..count{
+        if file&&folder{break;}
+        checkpoint(request,events,deadline)?;
+        let Ok(child)=(unsafe{view.GetItem::<IShellItem>(index)})else{continue;};
+        let Ok(attributes)=(unsafe{child.GetAttributes(SFGAO_FOLDER|SFGAO_FILESYSTEM)})else{continue;};
+        if attributes.0&SFGAO_FILESYSTEM.0==0{continue;}
+        let is_folder=attributes.0&SFGAO_FOLDER.0!=0;
+        if (is_folder&&folder)||(!is_folder&&file){continue;}
+        let Some(id)=zsdesk_windows::shell::pidl::item_pidl(&child)else{continue;};
+        if let Ok(menu)=ShellMenu::for_items(owner,std::slice::from_ref(&id)){let _=menu.populate(true,false);}
+        if is_folder{folder=true;}else{file=true;}
+    }
+    Ok(())
+}
+
 /// The source view's namespace is independent of the selected items' parents.
 /// In particular, a search result must remain a ResultsFolder even when its
 /// current selection happens to contain items from only one disk directory.

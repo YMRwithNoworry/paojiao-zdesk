@@ -249,7 +249,7 @@ fn exercise_results_palette(output:PathBuf,vista_layout:bool)->anyhow::Result<se
             ensure!(search_item_path(&unsafe{selected_items.GetItemAt(0)}?)?.as_ref()==Some(&row_paths[1]),"sorted selection targeted a different result");
             let menu:windows::Win32::UI::Shell::IContextMenu=unsafe{view.GetItemObject(windows::Win32::UI::Shell::SVGIO_SELECTION)}?;drop(menu);
             let identity=view.cast::<IUnknown>()?;
-            ensure!(!configure_results_columns(&view)&&!configure_results_columns(&view),"unchanged result columns or mode were reset");
+            ensure!(!configure_results_columns(&view,&(Vec::new(),0))&&!configure_results_columns(&view,&(Vec::new(),0)),"unchanged result columns or mode were reset");
             ensure!(unsafe{host.current_view()}?.cast::<IUnknown>()?==identity&&unsafe{folder.ItemCount(windows::Win32::UI::Shell::SVGIO_SELECTION)}?==1,"idempotent result layout lost view or selection");
             // Exercise palette changes while OnViewCreated is outstanding.
             // Desired colors may change, but the renderer is not rethemed until

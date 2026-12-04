@@ -22,6 +22,11 @@ include!(concat!(env!("OUT_DIR"),"/translations.rs"));
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn packed_catalog_finds_every_entry(){
+        let source:std::collections::BTreeMap<String,String>=serde_json::from_str(include_str!("../resources/strings.en.json")).unwrap();
+        for(zh,en)in &source{assert_eq!(english(zh),Some(en.as_str()),"{zh}");}
+        assert_eq!(english(""),None);assert_eq!(english("不存在的文本"),None);
+    }
     #[test]fn a_language_scope_preserves_unknown_user_text(){
         let _scope=Scope::english(true);assert_eq!(text("用户自己的文件名.txt"),"用户自己的文件名.txt");
         assert!(is_english());{let _chinese=Scope::english(false);assert!(!is_english());}assert!(is_english());

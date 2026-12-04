@@ -24,17 +24,22 @@ dirs = "6"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# One LTO unit lets the linker drop code that thin LTO duplicated across units.
+lto = "fat"
+codegen-units = 1
 
-# Size-oriented code generation for the Windows release.
+# Size-oriented code generation for the Windows release. Win32/Shell glue and
+# drawing code are not throughput-bound; "z" keeps its per-function attribute
+# through LTO. Search scanning lives in zsdesk-app, which stays at "s"
+# ("z" there made a 1M-row name scan about 35% slower).
 [profile.release.package.zsdesk-windows]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.zsdesk-ui]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.zsui]
-opt-level = "s"
+opt-level = "z"
 
 # Share code across the application and optimize for offline distribution.
 [profile.release.package.zsdesk-app]

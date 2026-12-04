@@ -417,6 +417,21 @@ struct Prepared {
     options: u32,
     volumes: Vec<Volume>,
 }
+/// Byte-equality proof for a fresh mapping. Fixed 8 MiB segments are hashed
+/// on worker threads and their digests combined, so the value depends only on
+/// the bytes, never on the number of threads.
+fn fingerprint(payload: &[u8], cancel: &impl Fn() -> bool) -> Result<blake3::Hash> {
+    const SEGMENT: usize = 8 * 1024 * 1024;
+    let segments: Vec<&[u8]> = payload.chunks(SEGMENT).collect();
+    let digests = super::parallel::map(&segments, |segment| blake3::hash(segment));
+    ensure!(!cancel(), "快照读取已取消");
+    let mut combined = blake3::Hasher::new();
+    combined.update(&(payload.len() as u64).to_le_bytes());
+    for digest in digests {
+        combined.update(digest.as_bytes());
+    }
+    Ok(combined.finalize())
+}
 static VALIDATE: Mutex<()> = Mutex::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(super) fn invalidate(path: &Path) {
@@ -438,6 +453,14 @@ pub(crate) fn diagnostics() -> serde_json::Value {
     }
 }
 static LAST: Mutex<Option<Arc<Prepared>>> = Mutex::new(None);
+#[derive(Default)]
+struct Part {
+    hits: Vec<(usize, usize)>,
+    total: u64,
+    scanned: u64,
+    #[cfg(test)]
+    seen: Vec<(usize, usize)>,
+}
 fn prepare(
     path: &Path,
     options: &SearchOptions,
@@ -475,12 +498,7 @@ fn prepare(
     // The on-disk SHA-256 authenticates the snapshot on preparation. A fast
     // in-memory fingerprint then proves byte equality on each new mapping,
     // without holding a file handle across atomic saves.
-    let mut fast = blake3::Hasher::new();
-    for chunk in payload.chunks(4 * 1024 * 1024) {
-        ensure!(!cancel(), "快照读取已取消");
-        fast.update(chunk);
-    }
-    let fingerprint = fast.finalize();
+    let fingerprint = fingerprint(payload, cancel)?;
     let cached = || {
         LAST.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -621,7 +639,7 @@ pub(super) fn search(
     path: &Path,
     options: &SearchOptions,
     request: &Request,
-    cancel: &impl Fn() -> bool,
+    cancel: &(impl Fn() -> bool + Sync),
 ) -> Result<Page> {
     use everything::SearchSort::{NameAsc, NameDesc};
     ensure!(
@@ -652,43 +670,68 @@ pub(super) fn search(
     let mut total = 0;
     let mut scanned = 0;
     for (v, vol) in vols.iter().enumerate() {
-        let mut memo = vec![0u8; (vol.starts.len() / 4 - 1).div_ceil(2)];
-        let mut last = None;
-        for row in 1..vol.flags.len() {
-            if row % 1024 == 0 {
-                ensure!(!cancel(), "搜索已取消");
+        // Two bits per (name, file-or-directory) pair; shared so a name probed
+        // by one worker is not probed again by another.
+        let memo: Vec<std::sync::atomic::AtomicU8> = (0..(vol.starts.len() / 4 - 1).div_ceil(2))
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect();
+        let parts = super::parallel::ranges(1..vol.flags.len(), 131_072);
+        let results = super::parallel::map(&parts, |rows| -> Result<Part> {
+            let mut part = Part::default();
+            let (hits, total, scanned) = (&mut part.hits, &mut part.total, &mut part.scanned);
+            let mut last = None;
+            for row in rows.clone() {
+                if row % 1024 == 0 {
+                    ensure!(!cancel(), "搜索已取消");
+                }
+                if !vol.visible(row, &mut last) {
+                    continue;
+                }
+                *scanned += 1;
+                let id = number(vol.names, row);
+                let dir = vol.flags[row] & DIRECTORY != 0;
+                let shift = (id % 2) * 4 + usize::from(dir) * 2;
+                let slot = &memo[id / 2];
+                let mut probe = (slot.load(Ordering::Relaxed) >> shift) & 3;
+                if probe == 0 {
+                    probe = match query.probe(vol.text(id), dir) {
+                        query::Probe::No => 1,
+                        query::Probe::Yes => 2,
+                        query::Probe::Path => 3,
+                    };
+                    slot.fetch_or(probe << shift, Ordering::Relaxed);
+                }
+                if probe == 1
+                    || (probe == 3
+                        && !query.matches(
+                            vol.text(id),
+                            dir,
+                            &vol.path(row)?.to_string_lossy().to_lowercase(),
+                        ))
+                {
+                    continue;
+                }
+                *total += 1;
+                #[cfg(test)]
+                part.seen.push((v, row));
+                let hits = &mut part.hits;
+                hits.push((v, row));
+                if hits.len() >= end + end.max(4096) {
+                    hits.select_nth_unstable_by(end, cmp);
+                    hits.truncate(end);
+                }
             }
-            if !vol.visible(row, &mut last) {
-                continue;
-            }
-            scanned += 1;
-            let id = number(vol.names, row);
-            let dir = vol.flags[row] & DIRECTORY != 0;
-            let shift = (id % 2) * 4 + usize::from(dir) * 2;
-            let slot = &mut memo[id / 2];
-            let mut probe = (*slot >> shift) & 3;
-            if probe == 0 {
-                probe = match query.probe(vol.text(id), dir) {
-                    query::Probe::No => 1,
-                    query::Probe::Yes => 2,
-                    query::Probe::Path => 3,
-                };
-                *slot |= probe << shift;
-            }
-            if probe == 1
-                || (probe == 3
-                    && !query.matches(
-                        vol.text(id),
-                        dir,
-                        &vol.path(row)?.to_string_lossy().to_lowercase(),
-                    ))
-            {
-                continue;
-            }
+            Ok(part)
+        });
+        for result in results {
+            let part = result?;
+            total += part.total;
+            scanned += part.scanned;
             #[cfg(test)]
-            super::runtime_regression::observe_hit(v, row);
-            total += 1;
-            hits.push((v, row));
+            for &(v, row) in &part.seen {
+                super::runtime_regression::observe_hit(v, row);
+            }
+            hits.extend(part.hits);
             if hits.len() >= end + end.max(4096) {
                 hits.select_nth_unstable_by(end, cmp);
                 hits.truncate(end);

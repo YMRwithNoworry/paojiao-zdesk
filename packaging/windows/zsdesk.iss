@@ -97,11 +97,14 @@ Source: "setup-logo-2x.bmp"; Flags: dontcopy
 Source: "setup-button.bmp"; Flags: dontcopy
 Source: "setup-button-2x.bmp"; Flags: dontcopy
 Source: "{#SourceDir}\ZSDesk.exe"; DestName: "ZSDesk-update-helper.exe"; Flags: dontcopy
-Source: "{#SourceDir}\msvcp140.dll"; Flags: dontcopy
-Source: "{#SourceDir}\vcruntime140.dll"; Flags: dontcopy
-Source: "{#SourceDir}\vcruntime140_1.dll"; Flags: dontcopy
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "ZSDeskWindowHook-*.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\ZSDeskWindowHook-*.dll"; DestDir: "{app}"; Flags: onlyifdoesntexist
+
+[InstallDelete]
+; ZSDesk.exe links the C/C++ runtime statically; earlier versions installed these DLLs beside it.
+Type: files; Name: "{app}\msvcp140.dll"
+Type: files; Name: "{app}\vcruntime140.dll"
+Type: files; Name: "{app}\vcruntime140_1.dll"
 
 [Icons]
 Name: "{group}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModelID: "{#ProductModelId}"; Check: not WizardNoIcons
@@ -194,9 +197,6 @@ procedure ExtractUpdateHelper;
 begin
   if HelperReady then Exit;
   ExtractTemporaryFile('ZSDesk-update-helper.exe');
-  ExtractTemporaryFile('msvcp140.dll');
-  ExtractTemporaryFile('vcruntime140.dll');
-  ExtractTemporaryFile('vcruntime140_1.dll');
   HelperReady := True;
 end;
 

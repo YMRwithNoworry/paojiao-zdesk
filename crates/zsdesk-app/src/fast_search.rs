@@ -2,6 +2,7 @@
 mod ntfs;
 mod metadata;
 mod native_scan;
+mod parallel;
 mod snapshot;
 pub(crate) mod mapped;
 pub(crate) mod query;

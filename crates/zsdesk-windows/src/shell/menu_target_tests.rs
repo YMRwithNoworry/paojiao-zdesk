@@ -157,3 +157,119 @@ fn v6_stable_list_identity_selects_the_clicked_row()->anyhow::Result<()>{
         Ok(())
     })
 }
+
+/// Real Shell view over a folder: the details header must stay a native control,
+/// in both the DirectUI and the classic list renderer.
+#[test]
+#[ignore="Hosts a real Shell view; requires ZSDESK_HEADER_FIXTURE (absolute folder)"]
+fn shell_details_header_is_a_native_control()->anyhow::Result<()>{
+    use zsdesk_core::model::explorer::ShellLocation;
+    let folder=std::path::PathBuf::from(std::env::var_os("ZSDESK_HEADER_FIXTURE").ok_or_else(||anyhow::anyhow!("fixture required"))?);
+    unsafe{OleInitialize(None)}?;let _apartment=Apartment;
+    let owner=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),w!("header fixture"),WS_POPUP|WS_CLIPCHILDREN,
+        40,40,900,600,None,None,None,None)}?;
+    struct Window(HWND);impl Drop for Window{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}
+    let _window=Window(owner);
+    unsafe{let _=ShowWindow(owner,SW_SHOWNOACTIVATE);}
+    let pump=|ms:u64|{let end=std::time::Instant::now()+std::time::Duration::from_millis(ms);
+        while std::time::Instant::now()<end{let mut m=MSG::default();
+            while unsafe{PeekMessageW(&mut m,None,0,0,PM_REMOVE)}.as_bool(){
+                if matches!(m.message,crate::shell::WM_SHELL_NAVIGATED|crate::shell::WM_SHELL_FOLDER_INVOKED)&&m.lParam.0!=0{unsafe{drop(Box::from_raw(m.lParam.0 as*mut ShellLocation));}continue;}
+                if m.message==crate::shell::WM_SHELL_SELECTION_CHANGED{unsafe{crate::shell::acknowledge_selection_changed(m.lParam.0);}continue;}
+                unsafe{let _=TranslateMessage(&m);DispatchMessageW(&m);}}
+            std::thread::sleep(std::time::Duration::from_millis(5));}};
+    let mut report=Vec::new();
+    for classic in [false,true]{
+        let browser=unsafe{crate::shell::ExplorerBrowserHost::create_transient(owner,RECT{left:0,top:0,right:880,bottom:580},false,crate::shell::Panes::default())}?;
+        browser.use_list_renderer(classic);
+        unsafe{browser.navigate(&ShellLocation::Path(folder.clone()))}?;pump(1500);
+        browser.set_view_mode(4,16)?;pump(400);
+        let view=browser.view_window().ok_or_else(||anyhow::anyhow!("no view window"))?;
+        // Find the header window anywhere below the view.
+        unsafe extern "system" fn visit(window:HWND,lp:LPARAM)->windows::core::BOOL{
+            let found=unsafe{&mut*(lp.0 as*mut Vec<(HWND,String)>)};found.push((window,class(window)));true.into()}
+        let mut children:Vec<(HWND,String)>=Vec::new();
+        let _=unsafe{EnumChildWindows(Some(view),Some(visit),LPARAM((&mut children as*mut Vec<(HWND,String)>)as isize))};
+        let header=children.iter().find(|(w,c)|c=="SysHeader32"&&unsafe{IsWindowVisible(*w)}.as_bool()).map(|(w,_)|*w);
+        let mut rect=RECT::default();
+        let point=if let Some(header)=header{unsafe{GetWindowRect(header,&mut rect)}?;POINT{x:(rect.left+rect.right)/2,y:(rect.top+rect.bottom)/2}}
+            else{unsafe{GetWindowRect(view,&mut rect)}?;POINT{x:rect.left+200,y:rect.top+12}};
+        let packed=LPARAM(((point.x as u16 as u32)|((point.y as u16 as u32)<<16))as isize);
+        let from_view=classify(view,view,packed);
+        let from_header=header.map(|h|classify(view,h,packed));
+        let at=unsafe{WindowFromPoint(point)};
+        // Right-click the header exactly as the mouse does and read the menu that opens.
+        let menu_items=std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let watcher={let menu_items=menu_items.clone();let pid=std::process::id();std::thread::spawn(move||{
+            for _ in 0..300{std::thread::sleep(std::time::Duration::from_millis(10));
+                let found=unsafe{FindWindowW(w!("#32768"),None)}.ok();
+                if let Some(menu)=found{let mut owner=0;unsafe{GetWindowThreadProcessId(menu,Some(&mut owner));}
+                    if owner==pid{let hmenu=HMENU(unsafe{SendMessageW(menu,0x01E1,None,None)}.0 as*mut _);
+                        let count=unsafe{GetMenuItemCount(Some(hmenu))};let mut names=Vec::new();
+                        for i in 0..count.max(0){let mut text=[0u16;128];let n=unsafe{GetMenuStringW(hmenu,i as u32,Some(&mut text),MF_BYPOSITION)};
+                            if n>0{names.push(String::from_utf16_lossy(&text[..n as usize]));}}
+                        *menu_items.lock().unwrap()=names;
+                        unsafe{let _=PostMessageW(Some(menu),WM_KEYDOWN,WPARAM(0x1B),LPARAM(0));let _=PostMessageW(Some(menu),WM_KEYDOWN,WPARAM(0x1B),LPARAM(0));}return;}}
+            }})};
+        let mut client=point;let _=unsafe{windows::Win32::Graphics::Gdi::ScreenToClient(at,&mut client)};
+        let lp=LPARAM(((client.x as u16 as u32)|((client.y as u16 as u32)<<16))as isize);
+        unsafe{let _=PostMessageW(Some(at),WM_RBUTTONDOWN,WPARAM(2),lp);let _=PostMessageW(Some(at),WM_RBUTTONUP,WPARAM(0),lp);}
+        pump(1500);let _=watcher.join();
+        let opened=menu_items.lock().unwrap().clone();
+        report.push(format!("classic={classic} classes={:?} header={header:?} point={point:?} at={} view-source={from_view:?} header-source={from_header:?} menu={opened:?}",
+            children.iter().map(|(_,c)|c.as_str()).collect::<Vec<_>>(),class(at)));
+        drop(browser);pump(200);
+    }
+    println!("{}",report.join("\n"));
+    Ok(())
+}
+
+/// Default folder columns and the remembered search-results layout.
+#[test]
+#[ignore="Hosts a real Shell view; requires ZSDESK_HEADER_FIXTURE (absolute folder with files)"]
+fn default_and_results_columns_are_applied()->anyhow::Result<()>{
+    use zsdesk_core::model::explorer::{ShellLocation,ViewColumn};
+    let folder=std::path::PathBuf::from(std::env::var_os("ZSDESK_HEADER_FIXTURE").ok_or_else(||anyhow::anyhow!("fixture required"))?);
+    unsafe{OleInitialize(None)}?;let _apartment=Apartment;
+    let owner=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),w!("columns fixture"),WS_POPUP|WS_CLIPCHILDREN,
+        -30000,-30000,900,600,None,None,None,None)}?;
+    struct Window(HWND);impl Drop for Window{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}
+    let _window=Window(owner);
+    let pump=|ms:u64|{let end=std::time::Instant::now()+std::time::Duration::from_millis(ms);
+        while std::time::Instant::now()<end{let mut m=MSG::default();
+            while unsafe{PeekMessageW(&mut m,None,0,0,PM_REMOVE)}.as_bool(){
+                if matches!(m.message,crate::shell::WM_SHELL_NAVIGATED|crate::shell::WM_SHELL_FOLDER_INVOKED)&&m.lParam.0!=0{unsafe{drop(Box::from_raw(m.lParam.0 as*mut ShellLocation));}continue;}
+                if m.message==crate::shell::WM_SHELL_SELECTION_CHANGED{unsafe{crate::shell::acknowledge_selection_changed(m.lParam.0);}continue;}
+                unsafe{let _=TranslateMessage(&m);DispatchMessageW(&m);}}
+            std::thread::sleep(std::time::Duration::from_millis(5));}};
+    let create=||unsafe{crate::shell::ExplorerBrowserHost::create_transient(owner,RECT{left:0,top:0,right:880,bottom:580},false,crate::shell::Panes::default())};
+    let browser=create()?;
+    unsafe{browser.navigate(&ShellLocation::Path(folder.clone()))}?;pump(1200);browser.set_view_mode(4,16)?;pump(300);
+    let (original,dpi)=browser.current_columns().ok_or_else(||anyhow::anyhow!("no columns"))?;
+    println!("system default: {:?}",original.iter().map(|c|(c.key.property_id,c.width)).collect::<Vec<_>>());
+    ensure!(original.len()>=3,"fixture needs at least three columns");
+    // A default of Name + the last two columns, reversed, with distinct widths.
+    let default:Vec<ViewColumn>=[&original[0],&original[original.len()-1],&original[original.len()-2]].into_iter()
+        .zip([301,122,143]).map(|(c,w)|ViewColumn{key:c.key.clone(),width:w}).collect();
+    ensure!(browser.apply_folder_columns(&default,dpi),"default columns were not applied");pump(200);
+    let (applied,_)=browser.current_columns().unwrap();
+    ensure!(applied==default,"default columns differ: {applied:?}");
+    // A folder already showing the default keeps its own widths.
+    let mut resized=default.clone();resized[1].width=200;
+    ensure!(browser.apply_folder_columns(&resized,dpi),"matching keys rejected");pump(100);
+    ensure!(browser.current_columns().unwrap().0==default,"remembered widths were overwritten");
+    drop(browser);pump(200);
+
+    // Results view: a fresh host shows the saved layout immediately.
+    let saved:Vec<ViewColumn>=default.iter().zip([420,88,99]).map(|(c,w)|ViewColumn{key:c.key.clone(),width:w}).collect();
+    for round in 0..2{
+        let browser=create()?;
+        if round==1{browser.set_results_columns(saved.clone(),dpi);}
+        unsafe{browser.navigate(&ShellLocation::Search{query:"x".into(),scope:None})}?;pump(1200);
+        let (shown,_)=browser.current_columns().ok_or_else(||anyhow::anyhow!("no result columns"))?;
+        println!("results round {round}: {:?}",shown.iter().map(|c|(c.key.property_id,c.width)).collect::<Vec<_>>());
+        if round==1{ensure!(shown==saved,"saved results layout not applied: {shown:?}");}
+        drop(browser);pump(200);
+    }
+    Ok(())
+}

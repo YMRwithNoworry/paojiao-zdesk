@@ -173,6 +173,39 @@ pub struct ShellViewState {
     pub column_dpi: u32,
 }
 
+/// Detail-column layouts shared by every window of a profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ColumnPreferences {
+    /// Columns applied to file-system folders; empty keeps each folder type's Shell default.
+    pub folder_default: Vec<ViewColumn>,
+    pub folder_default_dpi: u32,
+    /// Folders whose columns were changed away from `folder_default`.
+    pub custom_folders: std::collections::BTreeSet<PathBuf>,
+    /// Columns, order and widths of the search results view.
+    pub search_results: Vec<ViewColumn>,
+    pub search_results_dpi: u32,
+}
+impl ColumnPreferences {
+    pub const MAX_CUSTOM_FOLDERS: usize = 2048;
+    pub fn folder_key(path: &std::path::Path) -> PathBuf {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase())
+    }
+    pub fn uses_folder_default(&self, path: &std::path::Path) -> bool {
+        !self.folder_default.is_empty() && !self.custom_folders.contains(&Self::folder_key(path))
+    }
+    /// Records whether a folder keeps the default column set. Returns true when changed.
+    pub fn note_folder_columns(&mut self, path: &std::path::Path, columns: &[ViewColumn]) -> bool {
+        if self.folder_default.is_empty() || columns.is_empty() { return false; }
+        let key = Self::folder_key(path);
+        let same = columns.len() == self.folder_default.len()
+            && columns.iter().zip(&self.folder_default).all(|(a, b)| a.key == b.key);
+        if same { self.custom_folders.remove(&key) }
+        else if self.custom_folders.len() < Self::MAX_CUSTOM_FOLDERS { self.custom_folders.insert(key) }
+        else { false }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
     pub id: u64,
@@ -231,10 +264,75 @@ impl CommandBarItem {
 pub struct CommandBarPreferences {
     pub visible: bool,
     pub hidden_items: Vec<CommandBarItem>,
+    /// User-defined buttons, shown in their own group before "More".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomCommand>,
 }
 
 impl Default for CommandBarPreferences {
-    fn default() -> Self { Self { visible: true, hidden_items: Vec::new() } }
+    fn default() -> Self { Self { visible: true, hidden_items: Vec::new(), custom: Vec::new() } }
+}
+
+/// Built-in outline icons for custom command buttons: (key, Chinese label).
+pub const CUSTOM_COMMAND_ICONS: &[(&str, &str)] = &[
+    ("terminal", "终端"), ("code", "代码"), ("sparkle", "AI / 星光"), ("robot", "机器人"),
+    ("play", "运行"), ("bolt", "闪电"), ("gear", "齿轮"), ("wrench", "工具"),
+    ("git", "Git 分支"), ("package", "包 / 构建"), ("globe", "网页"), ("bug", "调试"),
+    ("script", "脚本"), ("star", "星标"), ("folder", "文件夹"), ("rocket", "发布"),
+];
+
+/// Shell that interprets a custom command line.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomCommandShell { #[default] PowerShell, WindowsPowerShell, Cmd }
+
+/// How the command's process is presented.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomCommandWindow {
+    /// New console window that stays open afterwards (interactive tools such as codex).
+    #[default]
+    KeepOpen,
+    /// New console window that closes when the command exits.
+    CloseOnExit,
+    /// No window; output is discarded.
+    Hidden,
+}
+
+/// A command-bar button that runs a shell command in the current folder.
+/// `command` may contain variables such as `{dir}`, `{file}` and `{files}`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomCommand {
+    pub name: String,
+    pub icon: String,
+    pub command: String,
+    pub shell: CustomCommandShell,
+    pub window: CustomCommandWindow,
+    /// Show the name beside the icon when the bar has room.
+    pub show_label: bool,
+}
+
+/// Ready-made custom commands offered in the "add from template" menu:
+/// (menu id suffix, menu label, command).
+pub fn custom_command_templates() -> Vec<(&'static str, &'static str, CustomCommand)> {
+    let make = |name: &str, icon: &str, command: &str, shell: CustomCommandShell, window: CustomCommandWindow| CustomCommand {
+        name: name.into(), icon: icon.into(), command: command.into(), shell, window, show_label: true };
+    use CustomCommandShell::*; use CustomCommandWindow::*;
+    vec![
+        ("codex", "Codex（在当前文件夹打开）", make("Codex", "sparkle", "codex", PowerShell, KeepOpen)),
+        ("codex-task", "Codex 任务（运行时输入要做的事）", make("Codex 任务", "robot", "codex \"{input:要让 Codex 在这个文件夹里做什么？}\"", PowerShell, KeepOpen)),
+        ("claude", "Claude Code", make("Claude", "star", "claude", PowerShell, KeepOpen)),
+        ("vscode", "用 VS Code 打开当前文件夹", make("VS Code", "code", "code .", Cmd, Hidden)),
+        ("git-status", "Git 状态", make("Git", "git", "git status", PowerShell, KeepOpen)),
+    ]
+}
+
+impl Default for CustomCommand {
+    fn default() -> Self {
+        Self { name: String::new(), icon: "terminal".into(), command: String::new(), shell: CustomCommandShell::default(),
+            window: CustomCommandWindow::default(), show_label: true }
+    }
 }
 
 impl CommandBarPreferences {
@@ -393,6 +491,7 @@ pub struct ExplorerUi {
     pub hide_file_colors: bool,
     pub local_shortcuts: std::collections::BTreeMap<u16,String>,
     pub show_details: bool,
+    pub columns: ColumnPreferences,
     pub command_bar: CommandBarPreferences,
     pub context_menu: ContextMenuPreferences,
     pub search_all_files: bool,
@@ -448,7 +547,7 @@ impl Default for ExplorerUi {
         Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dual_pane:false, folder_layouts:Default::default(), pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, mouse_gestures:true, everything_folder_sizes:false,
             close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
-            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false,
+            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,
             search_include_development:false,search_index_metadata:false,search_pinyin_initials:false,search_idle_seconds:300,

@@ -76,7 +76,7 @@ pub fn save(path:&Path,policy:&Policy,volumes:&[VolumeIndex],cancel:&impl Fn()->
             if id%4096==0 {ensure!(!cancel(),"快照保存已取消");}
             let name=names.get(id);
             let mut length=2;
-            if name!=std::ffi::OsStr::new(names.folded(id)) {
+            if *name!=*std::ffi::OsStr::new(names.folded(id)) {
                 for unit in name.encode_wide(){encoded[length..length+2].copy_from_slice(&unit.to_le_bytes());length+=2;}
             }
             encoded[..2].copy_from_slice(&(((length-2)/2) as u16).to_le_bytes());
@@ -185,7 +185,7 @@ pub fn load(path:&Path,policy:&Policy,cancel:&impl Fn()->bool)->Result<Vec<Volum
         let mut restored=load(&path,&policy,&||false)?;
         let index=&mut restored[0].index;
         for (n,word) in words.iter().enumerate(){
-            let id=index.name[n+1];assert_eq!(index.names.get(id),word.as_os_str());
+            let id=index.name[n+1];assert_eq!(&*index.names.get(id),word.as_os_str());
             assert_eq!(index.names.folded(id),word.to_string_lossy().to_lowercase());
             assert_eq!(index.names.intern(word)?,id);
         }

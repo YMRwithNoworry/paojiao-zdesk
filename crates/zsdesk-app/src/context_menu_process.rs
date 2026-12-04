@@ -992,6 +992,11 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             if request.folder.is_some() && (warm_background || warm_extensions) {
                 if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
                     background_view::prepare_folder(folder,&request,events)?;
+                    // The classic Windows 10 menu binds the real handlers on
+                    // every request; load them now so the first one is warm.
+                    if warm_background && !effective.drawn {
+                        let _=background_view::warm_extensions(window,folder,&request,events);
+                    }
                 }
             }
             return Ok(MenuOutcome::Dismissed);

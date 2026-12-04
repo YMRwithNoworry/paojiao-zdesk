@@ -11,6 +11,12 @@ pub(crate) fn has_active_dialog()->bool{DIALOG_BUSY.load(Ordering::Acquire)}
 mod watcher;
 mod capabilities;
 #[cfg(test)]#[path="file_dialog_takeover/native_tests.rs"]mod native_tests;
+fn trace(message:impl AsRef<str>){
+    if let Some(path)=std::env::var_os("ZSDESK_DIALOG_TRACE"){
+        use std::io::Write;
+        if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(file,"{:?} {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()%100000,message.as_ref());}
+    }
+}
 fn wide(value:&str)->Vec<u16>{value.encode_utf16().chain(Some(0)).collect()}
 fn class(window:HWND)->String{let mut value=[0u16;128];let n=unsafe{GetClassNameW(window,&mut value)}.max(0)as usize;String::from_utf16_lossy(&value[..n])}
 fn send(window:HWND,message:u32,wp:usize,lp:isize)->Option<usize>{let mut result=0;(unsafe{SendMessageTimeoutW(window,message,WPARAM(wp),LPARAM(lp),SMTO_ABORTIFHUNG|SMTO_BLOCK,250,Some(&mut result))}.0!=0).then_some(result)}
@@ -175,6 +181,19 @@ struct StableContract {
     observed:Option<(Contract,Instant)>,
     last_probe:Option<Instant>,
     location: Option<(String, Option<ShellLocation>)>,
+    first_probe:Option<Instant>,
+    unrecognized_since:Option<Instant>,
+}
+/// A caller's first dialog often loads UI Automation while the shell view is
+/// already present. An unreadable action tree is transient during that time;
+/// preserving the native dialog on the first failed read made the first open
+/// in every process fall back, so users had to open the dialog twice.
+const INSPECTION_GRACE:Duration=Duration::from_millis(2500);
+/// A masked dialog whose loaded controls never match a supported contract is
+/// released promptly instead of staying invisible until the watcher expires.
+const UNRECOGNIZED_RELEASE:Duration=Duration::from_millis(1500);
+fn inspection_retry(reason:capabilities::Preservation,first_probe:Instant,now:Instant)->bool{
+    reason==capabilities::Preservation::InspectionUnavailable&&now.saturating_duration_since(first_probe)<INSPECTION_GRACE
 }
 impl StableContract{
     fn initial_location(&mut self, address: HWND) -> Option<ShellLocation> {
@@ -287,6 +306,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
         }
         for event in rx.try_iter(){match event{
             Event::Ready{token,window}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
+                trace(format!("TRACE ready token={token}"));
                 session.picker=Some(window);
                 if enabled&&session.source.matches()&&session.early.as_ref().is_none_or(watcher::Claim::active){
                     let dialog = session.source.hwnd();
@@ -296,6 +316,10 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         continue;
                     }
                     match capabilities::inspect(dialog,&part,session.kind,automation.as_ref()){
+                        // The contract was fully inspected before the picker
+                        // started. A momentarily unreadable tree is not a new
+                        // caller contract; only definite extra actions are.
+                        Err(capabilities::Preservation::InspectionUnavailable)=>{trace(format!("TRACE ready-inspection-unavailable token={token}"));}
                         Err(reason)=>{session.close_picker();preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;}
                         Ok(true)=>{if !crate::window::picker::native_reply(window,token,NativeReply::MobileUpload){session.close_picker();continue;}}
                         Ok(false)=>{}
@@ -383,11 +407,31 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                 let source=preparing[index].source();let dialog=source.hwnd();let token=preparing[index].token();
                 let entry=contracts.entry(token).or_default();
                 if entry.last_probe.is_some_and(|at|at.elapsed()<Duration::from_millis(35)){index+=1;continue;}
-                entry.last_probe=Some(Instant::now());
+                let now=Instant::now();entry.last_probe=Some(now);let first_probe=*entry.first_probe.get_or_insert(now);
                 let part=parts(dialog);
                 let Some(kind)=(part.shell&&control_visible(part.name))
                     .then(||dialog_kind(dialog,&part,automation.as_ref())).flatten()
-                else{entry.reset();index+=1;continue;};
+                else {
+                    entry.reset();
+                    if part.shell && control_visible(part.name) {
+                        let since = *entry.unrecognized_since.get_or_insert(now);
+                        if since.elapsed() >= UNRECOGNIZED_RELEASE {
+                            trace(format!("TRACE unrecognized-dialog token={token}"));
+                            contracts.remove(&token);
+                            drop(preparing.remove(index));
+                            preserved_native += 1;
+                            last_preservation = Some("unrecognized-dialog");
+                            last_kind = Some("native");
+                            last_confirmation = None;
+                            continue;
+                        }
+                    } else {
+                        entry.unrecognized_since = None;
+                    }
+                    index += 1;
+                    continue;
+                };
+                entry.unrecognized_since = None;
                 if let Some(initial) = entry.initial_location(part.address) {
                     let Some(multiple) = automation.as_ref().and_then(|automation|multiple(automation,dialog)) else {
                         entry.reset();index+=1;continue;
@@ -402,13 +446,15 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     // The confirmation buttons can join the automation tree after the
                     // filename edit and Shell view. Inspect the settled controls.
                     if let Err(reason)=capabilities::inspect(dialog,&part,kind,automation.as_ref()){
-                        if reason==capabilities::Preservation::InspectionUnavailable {
+                        if inspection_retry(reason,first_probe,Instant::now()) {
+                            trace(format!("TRACE inspect-retry token={token}"));
                             index+=1;continue;
                         }
                         contracts.remove(&token);drop(preparing.remove(index));
                         preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;
                     }
                     if !preparing[index].active(){index+=1;continue;}
+                    trace(format!("TRACE start-picker token={token}"));
                     contracts.remove(&token);let early=preparing.remove(index);let(types,filter)=types(file_types);
                     let initial_name=if kind.folders(){String::new()}else{text(part.name).filter(|name|!name.contains(['*','?'])).unwrap_or_default()};
                     let owner=unsafe {GetWindow(dialog,GW_OWNER)}.ok().and_then(|window|{
@@ -424,7 +470,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     })?;
                     last_kind=Some(if kind.folders(){"folder"}else{"file"});last_confirmation=None;
                     sessions.push(Session{source,name:part.name,types:file_types,kind,multiple,accept,token,picker:None,guard:None,early:Some(early),worker:Some(worker),fallback:false});
-                }else{contracts.entry(token).or_default().reset();index+=1;}
+                }else{trace(format!("TRACE no-initial-location token={token}"));entry.reset();index+=1;}
             }
         }
         DIALOG_BUSY.store(!sessions.is_empty()||!returning.is_empty()||!preparing.is_empty(),std::sync::atomic::Ordering::Release);
@@ -511,6 +557,14 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
         assert!(control_visible(types),"only the top-level pre-show state may be ignored");
         unsafe{let _=ShowWindow(types,SW_HIDE);}
         assert!(!control_visible(types));Ok(())
+    }
+    #[test]fn first_dialog_inspection_failures_are_retried_before_preserving_native(){
+        use capabilities::Preservation;let start=Instant::now();
+        assert!(inspection_retry(Preservation::InspectionUnavailable,start,start+Duration::from_millis(300)));
+        assert!(!inspection_retry(Preservation::InspectionUnavailable,start,start+INSPECTION_GRACE));
+        for reason in [Preservation::MixedSelection,Preservation::AdditionalSelectionAction,Preservation::ConfirmationDropdown]{
+            assert!(!inspection_retry(reason,start,start),"definite caller contracts must never be retried into a takeover");
+        }
     }
     #[test]fn only_open_dialogs_are_admitted(){for value in ["打开(&O)","Open","选择文件"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
     #[test]fn folder_selection_requires_an_explicit_folder_contract(){
