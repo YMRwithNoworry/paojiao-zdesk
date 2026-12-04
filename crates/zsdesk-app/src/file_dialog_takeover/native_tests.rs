@@ -32,7 +32,7 @@ unsafe extern "system" fn offscreen(code:i32,wp:WPARAM,lp:LPARAM)->windows::Win3
     fn OnTypeChange(&self,dialog:Ref<IFileDialog>)->windows::core::Result<()>{if let Some(dialog)=dialog.as_ref(){eprintln!("native type changed: {:?}",unsafe{dialog.GetFileTypeIndex()});}Ok(())}
     fn OnOverwrite(&self,_:Ref<IFileDialog>,_:Ref<IShellItem>)->windows::core::Result<FDE_OVERWRITE_RESPONSE>{Ok(FDEOR_DEFAULT)}
 }
-pub(super) fn original(directory:PathBuf,ready:mpsc::Sender<isize>,kind:SelectionKind,accept_label:Option<&str>)->Result<(Vec<PathBuf>,u32,bool)>{
+pub(super) fn original(directory:PathBuf,ready:mpsc::Sender<isize>,kind:SelectionKind,accept_label:Option<&str>,with_filters:bool)->Result<(Vec<PathBuf>,u32,bool)>{
     let hook=unsafe{SetWindowsHookExW(WH_CBT,Some(offscreen),None,GetCurrentThreadId())}?;struct Hook(HHOOK);impl Drop for Hook{fn drop(&mut self){let _=unsafe{UnhookWindowsHookEx(self.0)};}}let _hook=Hook(hook);
     unsafe{OleInitialize(None)}?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
     let dialog:IFileOpenDialog=unsafe{CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER)}?;
@@ -42,21 +42,24 @@ pub(super) fn original(directory:PathBuf,ready:mpsc::Sender<isize>,kind:Selectio
     unsafe{dialog.SetOptions(if kind.folders(){FOS_PICKFOLDERS|FOS_PATHMUSTEXIST|FOS_FORCEFILESYSTEM}else{FOS_ALLOWMULTISELECT|FOS_FILEMUSTEXIST|FOS_FORCEFILESYSTEM})?;dialog.SetFolder(&folder)?;
         dialog.SetTitle(w!("ZSDesk Original Picker Test"))?;
         if let Some(label)=accept_label{dialog.SetOkButtonLabel(PCWSTR(wide(label).as_ptr()))?;}
-        if !kind.folders(){dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC{pszName:w!("文本文件"),pszSpec:w!("*.txt")},Common::COMDLG_FILTERSPEC{pszName:w!("所有文件"),pszSpec:w!("*.*")}])?;}}
+        if with_filters{dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC{pszName:w!("文本文件"),pszSpec:w!("*.txt")},Common::COMDLG_FILTERSPEC{pszName:w!("所有文件"),pszSpec:w!("*.*")}])?;}}
     let shown=unsafe{dialog.Show(None)};unsafe{dialog.Unadvise(cookie)}?;
     if let Err(error)=shown{ensure!(error.code().0 as u32==0x800704c7,"native dialog failed: {error}");return Ok((Vec::new(),0,true));}
     let items=unsafe{dialog.GetResults()}?;let mut paths=Vec::new();for index in 0..unsafe{items.GetCount()}?{
         let item=unsafe{items.GetItemAt(index)}?;let raw=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}?;let path=unsafe{raw.to_string()};unsafe{CoTaskMemFree(Some(raw.0.cast()))};paths.push(PathBuf::from(path?));
-    }Ok((paths,if kind.folders(){0}else{unsafe{dialog.GetFileTypeIndex()}?},false))
+    }Ok((paths,if with_filters{unsafe{dialog.GetFileTypeIndex()}?}else{0},false))
 }
 fn exercise(root:&Path)->Result<serde_json::Value>{
     unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
-    let automation:IUIAutomation=unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}?;
+    let automation=dialog_automation()?;
     let first=root.join("native source");let second=root.join("selected 中文");fs::create_dir_all(&first)?;fs::create_dir_all(&second)?;
     let expected=vec![second.join("first file.txt"),second.join("第二个.txt")];for path in &expected{fs::write(path,b"native return fixture")?;}
-    for (cancelled,label) in [(false,None),(true,None),(false,Some("上传(&U)")),(true,Some("Upload (&U)"))]{
+    for (cancelled,label,with_filters) in [
+        (false,None,true),(true,None,true),(false,Some("上传(&U)"),true),(true,Some("Upload (&U)"),true),
+        (false,None,false),(true,Some("Upload (&U)"),false),
+    ]{
         let(tx,rx)=mpsc::channel();let folder=first.clone();let(done_tx,done_rx)=mpsc::channel();
-        let worker=thread::spawn(move||{let _=done_tx.send(original(folder,tx,SelectionKind::Files,label));});
+        let worker=thread::spawn(move||{let _=done_tx.send(original(folder,tx,SelectionKind::Files,label,with_filters));});
         let window=HWND(rx.recv_timeout(Duration::from_secs(10)).context("native dialog ready")?as*mut _);
         struct Cancel(HWND);impl Drop for Cancel{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){let _=unsafe{PostMessageW(Some(self.0),WM_COMMAND,WPARAM(2),LPARAM(0))};}}}let _cancel=Cancel(window);
         let deadline=Instant::now()+Duration::from_secs(8);let part=loop{let part=parts(window);if part.shell&&!part.name.0.is_null()&&!part.address.0.is_null(){break part;}ensure!(Instant::now()<deadline,"native controls unavailable");thread::sleep(Duration::from_millis(20));};
@@ -68,9 +71,16 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         }
         ensure!(mode==Some(true),"native multi-selection mode was not recognized: {mode:?}");
         let location=text(part.address).and_then(|value|initial_location(&value));ensure!(location.as_ref().and_then(|location|location.as_path()).is_some_and(|path|crate::explorer_forwarder::same_path(path,&first)),"native initial folder mismatch: {location:?}");
-        let (filters,index)=types(part.types);ensure!(filters.len()==2&&index==0&&filters[0].pattern=="*.txt","native file filters mismatch");
+        let (filters,index)=types(part.types);
+        if with_filters {
+            ensure!(filters.len()==2&&index==0&&filters[0].pattern=="*.txt","native file filters mismatch");
+        } else {
+            ensure!(part.types.is_invalid() && filters.len()==1 && index==0 && filters[0].pattern=="*","missing native filters must allow all files");
+        }
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("original accept label")?;
         ensure!(dialog_kind(window,&part,Some(&automation))==Some(SelectionKind::Files),"file upload was not recognized as files: {accept}");
+        let capabilities = capabilities::inspect(window,&part,SelectionKind::Files,Some(&automation));
+        ensure!(capabilities==Ok(false),"ordinary native file dialog was rejected: {capabilities:?}");
         let mut session=Session{source:guard::Identity::capture(window).context("source identity")?,name:part.name,types:part.types,kind:SelectionKind::Files,multiple:true,accept,token:1,picker:None,guard:None,early:None,worker:None,fallback:false};
         if !cancelled{if let Some(executable)=std::env::var_os("ZSDESK_GUARD_TEST_EXE"){
             let picker=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),None,WS_POPUP,-30000,-30000,50,50,None,None,None,None)}?;
@@ -84,18 +94,18 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         if cancelled{
             session.close_picker();session.finish(Outcome::Cancelled)?;
             ensure!(unsafe{IsWindow(Some(window))}.as_bool(),"switching takeover off cancelled the caller's dialog");session.fallback=false;session.finish(Outcome::Cancelled)?;
-        }else{session.finish(Outcome::Selected{paths:expected.clone(),filter:1})?;}
+        }else{session.finish(Outcome::Selected{paths:expected.clone(),filter:usize::from(with_filters)})?;}
         let result=done_rx.recv_timeout(Duration::from_secs(10)).context("native dialog result timeout")??;
         worker.join().map_err(|_|anyhow::anyhow!("native source thread panicked"))?;
         ensure!(!unsafe{IsWindow(Some(window))}.as_bool(),"native caller window remained alive");
-        if cancelled{ensure!(result.2&&result.0.is_empty(),"Cancel did not propagate");}else{ensure!(!result.2&&result.0==expected&&result.1==2,"native caller received wrong files or filter: {result:?}");}
+        if cancelled{ensure!(result.2&&result.0.is_empty(),"Cancel did not propagate");}else{ensure!(!result.2&&result.0==expected&&result.1==if with_filters{2}else{0},"native caller received wrong files or filter: {result:?}");}
     }
     for (cancelled,label) in [
         (false,None),(true,None),(false,Some("上传")),(true,Some("上传")),
         (false,Some("上传(&U)")),(true,Some("Upload (&U)")),
         (false,Some("Open")),(true,Some("OK")),(false,Some("添加到项目"))]{
         let(tx,rx)=mpsc::channel();let folder=first.clone();let(done_tx,done_rx)=mpsc::channel();
-        let worker=thread::spawn(move||{let _=done_tx.send(original(folder,tx,SelectionKind::Folders,label));});
+        let worker=thread::spawn(move||{let _=done_tx.send(original(folder,tx,SelectionKind::Folders,label,false));});
         let window=HWND(rx.recv_timeout(Duration::from_secs(10)).context("native folder dialog ready")?as*mut _);
         struct Cancel(HWND);impl Drop for Cancel{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){let _=unsafe{PostMessageW(Some(self.0),WM_COMMAND,WPARAM(2),LPARAM(0))};}}}let _cancel=Cancel(window);
         let deadline=Instant::now()+Duration::from_secs(8);let part=loop{
@@ -109,6 +119,8 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
             }thread::sleep(Duration::from_millis(30));
         };
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("folder accept label")?;
+        let capabilities = capabilities::inspect(window,&part,SelectionKind::Folders,Some(&automation));
+        ensure!(capabilities==Ok(false),"ordinary native folder dialog was rejected: {capabilities:?}");
         let mut session=Session{source:guard::Identity::capture(window).context("folder source identity")?,name:part.name,types:HWND::default(),kind:SelectionKind::Folders,multiple:false,accept,token:2,picker:None,guard:None,early:None,worker:None,fallback:false};
         if cancelled{session.finish(Outcome::Cancelled)?;}else{
             ensure!(session.finish(Outcome::Selected{paths:vec![expected[0].clone()],filter:0}).is_err(),"folder caller accepted a file");

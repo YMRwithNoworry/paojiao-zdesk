@@ -19,8 +19,15 @@ static void signal(HWND window, bool explorer, UINT event) {
     if (GetPropW(window, marker) || !SetPropW(window, marker, reinterpret_cast<HANDLE>(1))) return;
     DWORD_PTR result = 0;
     // Allow the source thread to service the guard's bounded WM_GETTEXT reads.
-    SendMessageTimeoutW(receiver, WM_APP + 119, reinterpret_cast<WPARAM>(window), event,
-                        SMTO_ABORTIFHUNG, 80, &result);
+    if (SendMessageTimeoutW(receiver, WM_APP + 119, reinterpret_cast<WPARAM>(window), event,
+                            SMTO_ABORTIFHUNG, 80, &result) && !explorer && result && result < MAXDWORD) {
+        DWORD foreground_pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &foreground_pid);
+        if (foreground_pid == GetCurrentProcessId()) {
+            // Windows lets the foreground caller grant activation to its replacement.
+            AllowSetForegroundWindow(static_cast<DWORD>(result));
+        }
+    }
     RemovePropW(window, marker);
 }
 extern "C" __declspec(dllexport) void CALLBACK ZSDeskDialogEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {

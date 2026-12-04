@@ -4,7 +4,9 @@ use std::{cell::RefCell,io::{BufRead,BufReader,Write},process::{Child,ChildStdin
 use windows::Win32::{Foundation::{COLORREF,HANDLE,WAIT_TIMEOUT},System::{SystemInformation::GetTickCount64,Threading::{GetCurrentProcess,OpenProcess,WaitForSingleObject,PROCESS_QUERY_LIMITED_INFORMATION,PROCESS_SYNCHRONIZE}}};
 const MARKER:PCWSTR=w!("ZSDesk.EarlyFileDialog.v1");
 const MASK:u32=WS_EX_LAYERED.0|WS_EX_TOOLWINDOW.0|WS_EX_APPWINDOW.0|WS_EX_TRANSPARENT.0;
-const PREPARE_MS:u64=8000;
+const DISCOVERY_MS: u64 = 8000;
+const MASKED_PREPARE_MS: u64 = 2500;
+const HEARTBEAT_MS: u64 = 10000;
 const COMPLETE_MS:u64=2000;
 fn now()->u64{unsafe{GetTickCount64()}}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
@@ -105,13 +107,31 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
     let source=HWND(wp.0 as*mut _);
     // Cross-process style changes can synchronously reenter this endpoint.
     let accepted=WATCHER.with(|slot|{let Ok(mut slot)=slot.try_borrow_mut()else{return false;};
-        if let Some(watcher)=slot.as_mut(){watcher.observe(source);watcher.tick();true}else{false}});
+        if let Some(watcher)=slot.as_mut(){
+            watcher.observe(source);
+            let key = source.0 as isize;
+            if let Some(stamp) = watcher.pending.get(&key).copied() {
+                watcher.prepare(key, stamp);
+            }
+            true
+        }else{false}});
     if !accepted{return windows::Win32::Foundation::LRESULT(0);}
     let until=Instant::now()+Duration::from_millis(50);
     loop{
         if !process_commands(){break;}
-        let state=WATCHER.with(|slot|slot.borrow().as_ref().and_then(|watcher|watcher.entries.values().find(|entry|entry.lease.source.window==source.0 as isize).map(|entry|entry.hidden)));
-        if state!=Some(false)||Instant::now()>=until{break;}thread::sleep(Duration::from_millis(1));
+        let state = WATCHER.with(|slot| {
+            let slot = slot.borrow();
+            let watcher = slot.as_ref()?;
+            watcher.entries.values()
+                .find(|entry| entry.lease.source.hwnd() == source)
+                .map(|entry| (entry.hidden, watcher.parent))
+        });
+        match state {
+            Some((true, parent)) => return windows::Win32::Foundation::LRESULT(parent as isize),
+            None => break,
+            Some((false, _)) if Instant::now() >= until => break,
+            Some((false, _)) => thread::sleep(Duration::from_millis(1)),
+        }
     }
     windows::Win32::Foundation::LRESULT(0)
 }
@@ -126,25 +146,36 @@ impl Watcher{
         if pid==0||pid==self.parent||pid==std::process::id()||self.target.is_some_and(|target|target!=pid){return;}
         self.pending.entry(key).or_insert_with(now);
     }
-    fn tick(&mut self){
-        let pending:Vec<_>=self.pending.iter().map(|(key,stamp)|(*key,*stamp)).collect();
-        for (key,stamp) in pending{
-            let window=HWND(key as*mut _);
-            if !unsafe{IsWindow(Some(window))}.as_bool()||now().saturating_sub(stamp)>PREPARE_MS{self.pending.remove(&key);continue;}
-            let part=parts(window);
-            // The filename and acceptance controls exist before the Shell
-            // view finishes loading; masking must not wait for that view.
-            let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).map(|value|control_label(&value)).unwrap_or_default();
-            let provisional=part.native&&(open_label(&accept)||matches!(accept.as_str(),"上传"|"upload")
-                ||accept.starts_with("选择文件夹")||accept.starts_with("select folder"));
-            if !provisional&&(part.name.0.is_null()||dialog_kind(window,&part,None).is_none()){continue;}
-            self.pending.remove(&key);self.known.insert(key);
-            let Some(source)=guard::Identity::capture(window)else{continue;};let style=unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32;
-            if style&WS_EX_LAYERED.0!=0||!unsafe{IsWindowEnabled(window)}.as_bool(){continue;}
-            self.serial=self.serial.wrapping_add(1).max(1);let token=self.serial;
-            let lease=Lease{source,token,style,started:now()};
-            if self.output.try_send(Event::Prepared(lease.clone())).is_ok(){self.entries.insert(token,Entry{lease,hidden:false,picker:None,finishing:None});}
+    fn prepare(&mut self, key: isize, stamp: u64) {
+        let window = HWND(key as *mut _);
+        if !unsafe { IsWindow(Some(window)) }.as_bool() || now().saturating_sub(stamp) > DISCOVERY_MS {
+            self.pending.remove(&key);
+            return;
         }
+        if self.entries.len() >= 4 { return; }
+
+        let part = parts(window);
+        // The filename and acceptance controls exist before the Shell view loads.
+        let accept = unsafe { GetDlgItem(Some(window), 1) }.ok().and_then(text)
+            .map(|value| control_label(&value)).unwrap_or_default();
+        let provisional = part.native && (open_label(&accept) || matches!(accept.as_str(), "上传" | "upload")
+            || accept.starts_with("选择文件夹") || accept.starts_with("select folder"));
+        if !provisional && (part.name.0.is_null() || dialog_kind(window, &part, None).is_none()) { return; }
+
+        self.pending.remove(&key);
+        self.known.insert(key);
+        let Some(source) = guard::Identity::capture(window) else { return; };
+        let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_LAYERED.0 != 0 || !unsafe { IsWindowEnabled(window) }.as_bool() { return; }
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let token = self.serial;
+        let lease = Lease { source, token, style, started: now() };
+        if self.output.try_send(Event::Prepared(lease.clone())).is_ok() {
+            self.entries.insert(token, Entry { lease, hidden: false, picker: None, finishing: None });
+        }
+    }
+
+    fn tick(&mut self){
         let mut expired=Vec::new();
         for (token,entry) in &mut self.entries{
             if !entry.lease.source.matches(){expired.push(*token);continue;}
@@ -155,10 +186,12 @@ impl Watcher{
             // Validation can temporarily disable the caller. A live custom
             // picker remains the visible owner until acceptance or cancellation.
             if entry.finishing.is_some_and(|at|now().saturating_sub(at)>=COMPLETE_MS)
-                ||(entry.picker.is_none()&&entry.finishing.is_none()&&now().saturating_sub(entry.lease.started)>=PREPARE_MS){expired.push(*token);}
+                ||(entry.picker.is_none()&&entry.finishing.is_none()&&now().saturating_sub(entry.lease.started)>=MASKED_PREPARE_MS){expired.push(*token);}
         }
         for token in expired{self.release(token);}
         self.known.retain(|key|unsafe{IsWindow(Some(HWND(*key as*mut _)))}.as_bool());
+        let pending: Vec<_> = self.pending.iter().map(|(key, stamp)| (*key, *stamp)).collect();
+        for (key, stamp) in pending { self.prepare(key, stamp); }
     }
     fn control(&mut self,value:Control)->bool{match value{
         Control::Enable(enabled)=>{self.heartbeat=now();if self.enabled!=enabled{self.clear();self.enabled=enabled;self.known.clear();
@@ -166,7 +199,7 @@ impl Watcher{
             unsafe extern "system" fn visit(window:HWND,value:LPARAM)->BOOL{if class(window)=="#32770"{unsafe{(*(value.0 as*mut HashSet<isize>)).insert(window.0 as isize);}}true.into()}
             let _=unsafe{EnumWindows(Some(visit),LPARAM(&mut self.known as*mut _ as isize))};}},
         Control::Heartbeat=>self.heartbeat=now(),
-        Control::Hide(token)=>{if let Some(entry)=self.entries.get_mut(&token){if !entry.hidden&&now().saturating_sub(entry.lease.started)<PREPARE_MS&&mask(&entry.lease){
+        Control::Hide(token)=>{if let Some(entry)=self.entries.get_mut(&token){if !entry.hidden&&now().saturating_sub(entry.lease.started)<MASKED_PREPARE_MS&&mask(&entry.lease){
             entry.hidden=true;if self.output.try_send(Event::Hidden(entry.lease.clone())).is_ok(){return true;}}}self.release(token);},
         Control::Bind(token,picker)=>{if let Some(entry)=self.entries.get_mut(&token){let window=HWND(picker as*mut _);let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
             if pid==self.parent&&unsafe{GetPropW(window,crate::window::picker::MARKER)}.0 as usize==token as usize{entry.picker=Some(picker);return true;}}self.release(token);},
@@ -205,7 +238,7 @@ fn run()->Result<()>{
     while !dead.load(Ordering::Acquire)&&unsafe{WaitForSingleObject(parent.0,0)}==WAIT_TIMEOUT{
         if !process_commands(){break;}
         let mut message=MSG::default();for _ in 0..512{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
-        let healthy=WATCHER.with(|slot|{let mut slot=slot.borrow_mut();let watcher=slot.as_mut().unwrap();watcher.tick();now().saturating_sub(watcher.heartbeat)<PREPARE_MS+2000});if !healthy{break;}
+        let healthy=WATCHER.with(|slot|{let mut slot=slot.borrow_mut();let watcher=slot.as_mut().unwrap();watcher.tick();now().saturating_sub(watcher.heartbeat)<HEARTBEAT_MS});if !healthy{break;}
         thread::sleep(Duration::from_millis(5));
     }Ok(())
 }
@@ -220,7 +253,7 @@ fn run()->Result<()>{
         let until=Instant::now()+Duration::from_secs(10);while !root.join("go").exists(){ensure!(Instant::now()<until,"fixture start timeout");thread::sleep(Duration::from_millis(5));}
         let(tx,rx)=mpsc::channel::<isize>();let output=root.clone();let reporter=thread::spawn(move||{if let Ok(window)=rx.recv_timeout(Duration::from_secs(10)){let _=fs::write(output.join("source.json"),window.to_string());}});
         let kind=if std::env::var("ZSDESK_DIALOG_KIND").ok().as_deref()==Some("folder"){SelectionKind::Folders}else{SelectionKind::Files};
-        let result=super::super::native_tests::original(root.clone(),tx,kind,Some("上传(&U)"))?;
+        let result=super::super::native_tests::original(root.clone(),tx,kind,Some("上传(&U)"),!kind.folders())?;
         let _=reporter.join();fs::write(root.join("result.json"),serde_json::to_vec(&result)?)?;
         fs::write(root.join("activation-alpha.json"),super::super::native_tests::FIRST_ACTIVATION_ALPHA.load(Ordering::Relaxed).to_string())?;Ok(())
     }
@@ -256,6 +289,10 @@ fn run()->Result<()>{
             if matches!(mode,"disable"|"guard-failure"|"unclaimed"){
                 if mode=="disable"{watcher.enable(false)?;}else if mode=="guard-failure"{watcher.child.kill()?;watcher.child.wait()?;}
                 wait_until(||{if mode=="unclaimed"{watcher.heartbeat().ok();}!claim.active()},"original dialog was not restored")?;
+                if mode=="unclaimed"{
+                    ensure!(now().saturating_sub(claim.lease.started) <= MASKED_PREPARE_MS + 1000,
+                        "unclaimed native dialog remained masked past its preparation budget");
+                }
                 ensure!(unsafe{IsWindow(Some(window))}.as_bool()&&unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32&MASK==claim.lease.style&MASK,"recovery changed native styles");
                 unsafe{PostMessageW(Some(window),WM_COMMAND,WPARAM(2),LPARAM(0))}?;drop(claim);
             }else{
