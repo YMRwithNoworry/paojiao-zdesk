@@ -58,6 +58,7 @@ impl WindowState {
         let Some(id)=self.shown_tab else {return;};
         let mut snapshot=self.browser.as_ref().and_then(|b|unsafe {b.capture_view()});
         if !self.background_pane{if let Some(view)=snapshot.as_mut(){self.columns.preserve_tab_view(view);}}
+        if let Some(view)=snapshot.as_ref(){self.remember_columns(id,view);}
         if let Some(tab)=self.session.tabs.iter_mut().find(|t|t.id==id) {tab.view=snapshot;}
     }
     pub(super) unsafe fn request_navigation(&mut self,request:NavigationRequest) {
@@ -92,6 +93,10 @@ impl WindowState {
         }
         if let Some(browser) = &self.browser { browser.use_list_renderer(self.session.ui.interface_text_percent != 100); }
         self.browser_role=if global{BrowserRole::Results}else if recycle{BrowserRole::RecycleBin}else{BrowserRole::Ordinary};
+        if global { if let Some(browser)=&self.browser {
+            let saved=&self.session.ui.columns;
+            browser.set_results_columns(saved.search_results.clone(),saved.search_results_dpi);
+        } }
         let result=self.browser.as_ref().map(|b|unsafe {b.navigate(&target)});
         if !matches!(result,Some(Ok(()))) {unsafe {self.navigation_failed();}return;}
         unsafe {self.update_address();}
@@ -171,6 +176,9 @@ impl WindowState {
                 self.shown_tab=Some(request.tab.id);
                 self.session.tabs[index]=request.tab;
                 if self.queued.is_none() {
+                    if self.session.tabs[index].view.as_ref().is_none_or(|view|view.columns.is_empty()) {
+                        self.apply_default_columns(index);
+                    }
                     if let (Some(browser),Some(view))=(&self.browser,&self.session.tabs[index].view) {
                         unsafe {browser.restore_view(view);}
                     }
@@ -569,5 +577,44 @@ pub(super) fn window_text(hwnd:HWND)->String {
         }
         let search=ShellLocation::Search{query:"文件".into(),scope:None};
         assert!(!leaves_results(BrowserRole::Results,true,&search));
+    }
+}
+
+impl WindowState {
+    /// Opens a folder with the user's default detail columns, unless that
+    /// folder's columns were changed away from the default.
+    fn apply_default_columns(&self,index:usize) {
+        let prefs=&self.session.ui.columns;
+        let Some(path)=self.session.tabs.get(index).and_then(|tab|tab.current().as_path()) else {return;};
+        if !prefs.uses_folder_default(path) {return;}
+        if let Some(browser)=&self.browser {browser.apply_folder_columns(&prefs.folder_default,prefs.folder_default_dpi);}
+    }
+    /// Keeps the search results layout and per-folder column exceptions in the
+    /// shared profile, so every window and later searches reuse them.
+    fn remember_columns(&mut self,tab:u64,view:&zsdesk_core::model::explorer::ShellViewState) {
+        if view.columns.is_empty() || self.picker.is_some() {return;}
+        let Some(location)=self.session.tabs.iter().find(|t|t.id==tab).map(|t|t.current().clone()) else {return;};
+        let columns=view.columns.clone();let dpi=view.column_dpi;
+        let changed=match &location {
+            ShellLocation::Search{..} if self.browser_role==BrowserRole::Results => {
+                let prefs=&mut self.session.ui.columns;
+                if prefs.search_results==columns && prefs.search_results_dpi==dpi {false}
+                else {prefs.search_results=columns.clone();prefs.search_results_dpi=dpi;true}
+            }
+            location => match location.as_path() {
+                Some(path) => self.session.ui.columns.note_folder_columns(path,&columns),
+                None => false,
+            },
+        };
+        if !changed {return;}
+        let path=location.as_path().map(std::path::Path::to_path_buf);
+        let result=crate::storage::update_shared_ui(&self.config_path,|ui|{
+            match &path {
+                None => {ui.columns.search_results=columns;ui.columns.search_results_dpi=dpi;}
+                Some(path) => {ui.columns.note_folder_columns(path,&columns);}
+            }
+            ui.columns.clone()
+        });
+        if let Ok(columns)=result {self.session.ui.columns=columns;}
     }
 }

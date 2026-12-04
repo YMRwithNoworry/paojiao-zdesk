@@ -1562,6 +1562,7 @@ impl WindowState {
                         self.session.ui.local_shortcuts=saved.ui.local_shortcuts;
                         self.session.ui.file_colors=saved.ui.file_colors;
                         self.session.ui.hide_file_colors=saved.ui.hide_file_colors;
+                        self.session.ui.columns=saved.ui.columns;
                         if self.preview_resize.is_none(){self.session.ui.preview_width=saved.ui.preview_width;}
                     }
                     context_menu::schedule_prewarm(self.hwnd);
