@@ -83,13 +83,14 @@ fn unsupported_stable_ids_and_owner_data_keep_the_exact_msaa_row()->anyhow::Resu
 
 #[test]
 fn classic_list_view_context_hit_selects_exact_row_and_preserves_selected_group()->anyhow::Result<()>{
+    use anyhow::Context;
     native_context::private_desktop("menu-selection",||{
-    let fixture=fixture()?;select(fixture.list,0);select(fixture.list,1);
-    ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,0,35)?)?==ViewMenuTarget::Selection,"name hit was not an item");
+    let fixture=fixture().context("create classic list fixture")?;select(fixture.list,0);select(fixture.list,1);
+    ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,0,35)?).context("prepare selected first row")?==ViewMenuTarget::Selection,"name hit was not an item");
     ensure!(selected(fixture.list)==[0,1],"right click on a selected row lost multiple selection");
-    ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,2,35)?)?==ViewMenuTarget::Selection,"new item was not hit");
+    ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,2,35)?).context("prepare unselected third row")?==ViewMenuTarget::Selection,"new item was not hit");
     ensure!(selected(fixture.list)==[2],"clicked file did not replace an unrelated selection");
-    ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,0,220)?)?==ViewMenuTarget::Selection,"report subitem was not part of its file row");
+    ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,0,220)?).context("prepare first-row report subitem")?==ViewMenuTarget::Selection,"report subitem was not part of its file row");
     ensure!(selected(fixture.list)==[0],"subitem hit selected the wrong row");
     ensure!(prepare(fixture.owner,fixture.list,LPARAM(-1))?==ViewMenuTarget::CurrentSelection,"keyboard menu did not preserve its selection contract");
     ensure!(selected(fixture.list)==[0],"keyboard menu changed the row");

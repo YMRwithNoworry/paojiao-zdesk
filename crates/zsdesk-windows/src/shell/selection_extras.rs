@@ -254,15 +254,15 @@ mod tests {
         let menu = ShellMenu::for_items(HWND::default(), std::slice::from_ref(&item))?;
         menu.populate(true, false)?;
         let extra = ExtraCommands::attach(&menu, &[item], 0, false)?;
+        let expected_shortcut = shortcut.canonicalize()?;
         assert!(extra
             .commands
             .iter()
-            .any(|c| matches!(c,Command::Reveal(p) if p==&shortcut)));
+            .any(|c| matches!(c,Command::Reveal(p) if p.canonicalize().ok().as_ref()==Some(&expected_shortcut))));
         let pidl = shortcut_target(&shortcut)?;
-        assert_eq!(
-            super::super::file_transfer::paths_from_pidls(&[pidl])?,
-            vec![target]
-        );
+        let resolved = super::super::file_transfer::paths_from_pidls(&[pidl])?;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].canonicalize()?, target.canonicalize()?);
         Ok(())
     }
 }
