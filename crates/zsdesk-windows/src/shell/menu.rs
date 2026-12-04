@@ -39,6 +39,8 @@ pub const SHELL_FIRST: u32 = 1;
 pub const SHELL_LAST: u32 = 0x6FFF;
 /// Application items appended to a Shell menu should use ids from here.
 pub const APP_FIRST: u32 = 0x7000;
+/// Reserved application ID of the deferred top-level "新建文件夹" shortcut.
+const EXPOSED_NEW_FOLDER: u32 = APP_FIRST + 0x0F00;
 
 /// Compares immutable Shell selections as sets, including PIDLs whose cached
 /// filesystem metadata changed. A missing/replaced item never matches a saved
@@ -539,12 +541,15 @@ pub struct ShellMenu {
     extended: Cell<bool>,
     optimized:Cell<Option<bool>>,
     directory:RefCell<Option<Vec<u16>>>,
+    /// A top-level "新建文件夹" shortcut whose ShellNew submenu is initialized
+    /// only when the user actually chooses it.
+    exposed_new_folder:Cell<bool>,
 }
 
 impl ShellMenu {
     pub fn new(menu: IContextMenu) -> Result<Self> {
         let hmenu = unsafe { CreatePopupMenu()? };
-        Ok(Self { menu, hmenu,owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None) })
+        Ok(Self { menu, hmenu,owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None),exposed_new_folder:Cell::new(false) })
     }
     pub fn new_background(menu:IContextMenu)->Result<Self>{let mut value=Self::new(menu)?;value.background=true;Ok(value)}
 
@@ -745,6 +750,9 @@ impl ShellMenu {
         let result = self.track_populated(owner,point,pidls,folder,background,browser,
             application_count + extra.count(),intercept,before)?;
         if let MenuOutcome::Application(id) = result {
+            if id == EXPOSED_NEW_FOLDER && self.exposed_new_folder.get() {
+                return self.invoke_exposed_new_folder(owner, before);
+            }
             if extra.handles(id) {
                 before()?;
                 extra.execute(owner,id,pidls)?;
@@ -756,7 +764,8 @@ impl ShellMenu {
     fn track_populated(&self, owner: HWND, point: POINT, pidls: &[Vec<u8>], folder: Option<&IShellItem>, background: bool, browser:Option<&IExplorerBrowser>,
             application_count: usize, intercept: MenuInterceptions, before: &mut dyn FnMut() -> Result<()>) -> Result<MenuOutcome> {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
-        let applications = application_ids(application_count)?;
+        let mut applications = application_ids(application_count)?;
+        if self.exposed_new_folder.get() { applications.push(EXPOSED_NEW_FOLDER); }
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
         if !options.drawn&&uses_modern_presenter(options.modern,self.extended.get()&&self.input_flags.get()&2==0,application_count,background,folder.is_some()){
@@ -876,30 +885,61 @@ impl ShellMenu {
 
     /// Promote the provider's existing folder template without replacing its
     /// command ID, working directory, collision handling or create callback.
+    ///
+    /// Initializing the ShellNew ("新建") submenu enumerates every registered
+    /// document template, which costs tens to hundreds of milliseconds on each
+    /// background right-click. Explorer defers that work until the submenu is
+    /// opened, so the shortcut is inserted with a reserved ID here and the
+    /// submenu is initialized only when the shortcut is chosen.
     pub fn expose_new_folder(&self) {
         use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW,MF_STRING};
         if !self.background || self.recycle_bin || !common_command_visible(&context_menu_options(),"newfolder","新建文件夹"){return;}
+        let Some(position)=self.new_submenu_position(true) else {return};
+        let label:Vec<_>=zsdesk_core::i18n::text("新建文件夹").encode_utf16().chain(Some(0)).collect();
+        if unsafe{InsertMenuW(self.hmenu,position as u32,MF_BYPOSITION|MF_STRING,EXPOSED_NEW_FOLDER as usize,PCWSTR(label.as_ptr()))}.is_ok(){
+            self.exposed_new_folder.set(true);
+        }
+    }
+
+    /// Position of the top-level ShellNew cascade. With `require_absent_shortcut`
+    /// a provider that already shows its own "新建文件夹" yields `None`.
+    fn new_submenu_position(&self,require_absent_shortcut:bool)->Option<i32>{
         for i in 0..unsafe{GetMenuItemCount(Some(self.hmenu))}.max(0){
             let mut text=[0u16;128];
             let n=unsafe{GetMenuStringW(self.hmenu,i as u32,Some(&mut text),MF_BYPOSITION)}.max(0) as usize;
             let label=String::from_utf16_lossy(&text[..n]).replace('&',"").to_lowercase();
             let label=label.split(['(','\t']).next().unwrap_or("").trim();
-            if matches!(label,"新建文件夹"|"new folder"){return;}
+            if require_absent_shortcut&&matches!(label,"新建文件夹"|"new folder")&&unsafe{GetMenuItemID(self.hmenu,i)}!=EXPOSED_NEW_FOLDER{return None;}
             if !matches!(label,"新建"|"新增"|"new"){continue;}
-            let sub=unsafe{GetSubMenu(self.hmenu,i)};
-            if sub.is_invalid(){continue;}
-            self.init_popup(sub,i);
+            if !unsafe{GetSubMenu(self.hmenu,i)}.is_invalid(){return Some(i);}
+        }
+        None
+    }
+
+    /// Resolve the deferred shortcut to the provider's own NewFolder command
+    /// and invoke it through the same context, site and working directory.
+    fn invoke_exposed_new_folder(&self,owner:HWND,before:&mut dyn FnMut()->Result<()>)->Result<MenuOutcome>{
+        if let Some(position)=self.new_submenu_position(false){
+            let sub=unsafe{GetSubMenu(self.hmenu,position)};
+            self.init_popup(sub,position);
             for child in 0..unsafe{GetMenuItemCount(Some(sub))}.max(0){
                 let id=unsafe{GetMenuItemID(sub,child)};
                 if self.verb(id).is_some_and(|v|v.eq_ignore_ascii_case("newfolder")){
                     let state=unsafe{GetMenuState(sub,child as u32,MF_BYPOSITION)};
-                    if state & (MF_GRAYED.0|MF_DISABLED.0) != 0{return;}
-                    let label:Vec<_>=zsdesk_core::i18n::text("新建文件夹").encode_utf16().chain(Some(0)).collect();
-                    unsafe{let _=InsertMenuW(self.hmenu,i as u32,MF_BYPOSITION|MF_STRING,id as usize,PCWSTR(label.as_ptr()));}
-                    return;
+                    if state & (MF_GRAYED.0|MF_DISABLED.0) != 0{
+                        return Err(windows::core::Error::new(windows::core::HRESULT(0x80070005u32 as i32),zsdesk_core::i18n::text("当前文件夹不能新建文件夹")));
+                    }
+                    before()?;
+                    self.invoke(owner,id,None,false,false)?;
+                    return Ok(MenuOutcome::ShellInvoked);
                 }
             }
         }
+        // The cascade can be removed by a user filter after this shortcut was
+        // added. The ShellNew handler also accepts its canonical verb.
+        before()?;
+        self.invoke_verb(owner,"NewFolder",false)?;
+        Ok(MenuOutcome::ShellInvoked)
     }
 
     /// Finds the submenu that contains `verb` (used to extract "新建").
@@ -980,6 +1020,9 @@ fn legacy_should_hide(verb: Option<&str>, label: &str, options: &ContextMenuOpti
 }
 
 pub(super) fn canonical_verb(context: &IContextMenu, id: u32) -> Option<String> {
+    // The deferred top-level shortcut presents as the provider's NewFolder
+    // command (icon, catalog identity); it is dispatched by ShellMenu itself.
+    if id == EXPOSED_NEW_FOLDER { return Some("NewFolder".into()); }
     if !ShellMenu::is_shell_id(id) { return None; }
     canonical_verb_at_offset(context, id - SHELL_FIRST)
 }
