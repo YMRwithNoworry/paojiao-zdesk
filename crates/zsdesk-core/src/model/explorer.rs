@@ -173,6 +173,39 @@ pub struct ShellViewState {
     pub column_dpi: u32,
 }
 
+/// Detail-column layouts shared by every window of a profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ColumnPreferences {
+    /// Columns applied to file-system folders; empty keeps each folder type's Shell default.
+    pub folder_default: Vec<ViewColumn>,
+    pub folder_default_dpi: u32,
+    /// Folders whose columns were changed away from `folder_default`.
+    pub custom_folders: std::collections::BTreeSet<PathBuf>,
+    /// Columns, order and widths of the search results view.
+    pub search_results: Vec<ViewColumn>,
+    pub search_results_dpi: u32,
+}
+impl ColumnPreferences {
+    pub const MAX_CUSTOM_FOLDERS: usize = 2048;
+    pub fn folder_key(path: &std::path::Path) -> PathBuf {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase())
+    }
+    pub fn uses_folder_default(&self, path: &std::path::Path) -> bool {
+        !self.folder_default.is_empty() && !self.custom_folders.contains(&Self::folder_key(path))
+    }
+    /// Records whether a folder keeps the default column set. Returns true when changed.
+    pub fn note_folder_columns(&mut self, path: &std::path::Path, columns: &[ViewColumn]) -> bool {
+        if self.folder_default.is_empty() || columns.is_empty() { return false; }
+        let key = Self::folder_key(path);
+        let same = columns.len() == self.folder_default.len()
+            && columns.iter().zip(&self.folder_default).all(|(a, b)| a.key == b.key);
+        if same { self.custom_folders.remove(&key) }
+        else if self.custom_folders.len() < Self::MAX_CUSTOM_FOLDERS { self.custom_folders.insert(key) }
+        else { false }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
     pub id: u64,
@@ -458,6 +491,7 @@ pub struct ExplorerUi {
     pub hide_file_colors: bool,
     pub local_shortcuts: std::collections::BTreeMap<u16,String>,
     pub show_details: bool,
+    pub columns: ColumnPreferences,
     pub command_bar: CommandBarPreferences,
     pub context_menu: ContextMenuPreferences,
     pub search_all_files: bool,
@@ -513,7 +547,7 @@ impl Default for ExplorerUi {
         Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dual_pane:false, folder_layouts:Default::default(), pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, mouse_gestures:true, everything_folder_sizes:false,
             close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
-            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false,
+            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,
             search_include_development:false,search_index_metadata:false,search_pinyin_initials:false,search_idle_seconds:300,

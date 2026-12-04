@@ -460,9 +460,14 @@ fn mapped_snapshot_latency_and_membership()->Result<()>{
                 assert_eq!(events.last().unwrap().indexed,page.total);
                 assert_eq!(events.into_iter().flat_map(|e|e.paths).collect::<Vec<_>>(),page.paths);
             }
-            times.sort();cases.push(json!({"query":term,"count":count,"median_us":times[2]}));
+            request.offset=0;request.sort=everything::SearchSort::NameAsc;
+            let mut warm=Vec::new();
+            for _ in 0..5{let(tx,rx)=mpsc::sync_channel(64);let t=Instant::now();native::execute_cached(&core,&o,None,&state,&tx,&request)?;warm.push(t.elapsed().as_micros());drop(rx);}
+            warm.sort();
+            times.sort();cases.push(json!({"query":term,"count":count,"median_us":times[2],"warm_median_us":warm[2]}));
         }
-        report.push(json!({"format":if path==&input{"installed_snapshot"}else{"compact_snapshot"},"prime_ms":prime,
+        let (rows,heap,_,_)=native::inspect(&core);
+        report.push(json!({"rows":rows,"resident_heap_bytes":heap,"format":if path==&input{"installed_snapshot"}else{"compact_snapshot"},"prime_ms":prime,
             "first_ms":first_ms,"first_total":first.total,"canonical_load_ms":loaded,"layout":layout,"cases":cases}));
         mapped::invalidate(path);
     }

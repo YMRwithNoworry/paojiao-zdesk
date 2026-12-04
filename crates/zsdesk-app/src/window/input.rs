@@ -630,6 +630,11 @@ impl WindowState {
                 columns.push(menus::entry(zsdesk_core::i18n::text("创建时间"),"column-created",true,created));
             }
             columns.push(menus::item(zsdesk_core::i18n::text("选择详细信息…"),"column-choose"));
+            if self.current_location().as_path().is_some() {
+                columns.push(menus::MenuItemSpec::Separator);
+                columns.push(menus::item(zsdesk_core::i18n::text("将当前列设为所有文件夹的默认列"),"column-set-default"));
+                columns.push(menus::entry(zsdesk_core::i18n::text("恢复系统默认列"),"column-reset-default",!self.session.ui.columns.folder_default.is_empty(),false));
+            }
             menu.items.push(menus::submenu(zsdesk_core::i18n::text("详细信息列"),columns));
         }
         let choice = popup(self.hwnd, &menu, anchor);
@@ -639,6 +644,20 @@ impl WindowState {
                     match super::detail_columns::choose(self.hwnd,browser,self.dark){
                         Ok(true)=>{unsafe{self.capture_active();}self.save();}
                         Ok(false)=>{}
+                        Err(error)=>self.show_message(error.to_string()),
+                    }
+                }
+            }
+            Some(id @ ("column-set-default" | "column-reset-default")) => {
+                let captured=if id=="column-set-default" {self.browser.as_ref().and_then(|browser|browser.current_columns())} else {Some((Vec::new(),0))};
+                if let Some((columns,dpi))=captured {
+                    match crate::storage::update_shared_ui(&self.config_path,|ui|{
+                        ui.columns.folder_default=columns;ui.columns.folder_default_dpi=dpi;ui.columns.custom_folders.clear();ui.columns.clone()
+                    }) {
+                        Ok(saved)=>{
+                            let set=!saved.folder_default.is_empty();self.session.ui.columns=saved;
+                            self.show_message(zsdesk_core::i18n::text(if set {"已设为默认列，打开其他文件夹时生效"} else {"已恢复系统默认列，新打开的文件夹按文件夹类型显示"}).into());
+                        }
                         Err(error)=>self.show_message(error.to_string()),
                     }
                 }

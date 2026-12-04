@@ -321,47 +321,65 @@ fn execute_inner(core:&Core,options:&SearchOptions,roots:Option<&[PathBuf]>,shar
     let mut last_progress=Instant::now();
     let prefix=(request.offset as usize).saturating_add(request.limit as usize);
     let trim_at=prefix.saturating_add(prefix.max(4096));
+    let by_name=matches!(request.sort,everything::SearchSort::NameAsc|everything::SearchSort::NameDesc);
     for which in 0..volumes.len(){
-        let index=&volumes[which].index;
-        // Two bits encode a probe for each (name, file-or-directory) pair.
-        let mut memo=vec![0u8;index.names.len().div_ceil(2)];
-        let mut last_parent=None;
-        for row in 1..index.len() as u32{
-            if row%1024==0{ensure!(shared.current(request.generation)&&!shared.cancelled(),"搜索已取消");}
-            let volume=&mut volumes[which];
-            let index=&volume.index;
-            if !index.searchable_with_parent(row,&mut last_parent){continue;}
-            scanned+=1;
-            let id=index.name[row as usize];
-            let dir=index.is_dir(row);
-            let slot=&mut memo[id as usize/2];
-            let shift=(id%2)*4+u32::from(dir)*2;
-            let mut probe=(*slot>>shift)&3;
-            if probe==0{
-                probe=match query.probe(index.names.folded(id),dir){Probe::No=>1,Probe::Yes=>2,Probe::Path=>3};
-                *slot|=probe<<shift;
-            }
-            if probe==1 || (probe==3&&!index.path(&volume.root,row).is_some_and(|path|
-                query.matches(index.names.folded(id),dir,&path.to_string_lossy().to_lowercase()))){continue;}
-            #[cfg(test)]super::runtime_regression::observe_hit(which,row as usize);
-            total+=1;
-            let value=match request.sort{
-                everything::SearchSort::NameAsc|everything::SearchSort::NameDesc=>0,
-                sort=>{
+        // Match on worker threads over a shared read-only catalog. Two bits
+        // encode a probe for each (name, file-or-directory) pair.
+        let parts={
+            let shared_volumes:&[VolumeIndex]=volumes;
+            let index=&shared_volumes[which].index;let root=&shared_volumes[which].root;
+            let memo:Vec<std::sync::atomic::AtomicU8>=(0..index.names.len().div_ceil(2)).map(|_|std::sync::atomic::AtomicU8::new(0)).collect();
+            let ranges=super::parallel::ranges(1..index.len(),131_072);
+            super::parallel::map(&ranges,|rows|->Result<MatchPart>{
+                let mut part=MatchPart::default();let mut last_parent=None;
+                for row in rows.start as u32..rows.end as u32{
+                    if row%1024==0{ensure!(shared.current(request.generation)&&!shared.cancelled(),"搜索已取消");}
+                    if !index.searchable_with_parent(row,&mut last_parent){continue;}
+                    part.scanned+=1;
+                    let id=index.name[row as usize];
+                    let dir=index.is_dir(row);
+                    let slot=&memo[id as usize/2];
+                    let shift=(id%2)*4+u32::from(dir)*2;
+                    let mut probe=(slot.load(Ordering::Relaxed)>>shift)&3;
+                    if probe==0{
+                        probe=match query.probe(index.names.folded(id),dir){Probe::No=>1,Probe::Yes=>2,Probe::Path=>3};
+                        slot.fetch_or((probe<<shift) as u8,Ordering::Relaxed);
+                    }
+                    if probe==1 || (probe==3&&!index.path(root,row).is_some_and(|path|
+                        query.matches(index.names.folded(id),dir,&path.to_string_lossy().to_lowercase()))){continue;}
+                    part.total+=1;
+                    #[cfg(test)]part.seen.push(row as usize);
+                    part.rows.try_reserve(1)?;
+                    part.rows.push(RankedRow{hit:((which as u64)<<32)|u64::from(row),value:0});
+                    if by_name&&part.rows.len()>=trim_at{
+                        part.rows.select_nth_unstable_by(prefix,|a,b|compare_rows(shared_volumes,request.sort,a,b));
+                        part.rows.truncate(prefix);
+                    }
+                }
+                Ok(part)
+            })
+        };
+        for part in parts{
+            let part=part?;scanned+=part.scanned;
+            #[cfg(test)]for row in &part.seen{super::runtime_regression::observe_hit(which,*row);}
+            total+=part.total;
+            for row in part.rows{
+                let value=if by_name{0}else{
                     ensure!(shared.current(request.generation)&&!shared.cancelled(),"读取结果属性已取消");
-                    let value=sort_attribute(volume,row,sort);
+                    let volume=&mut volumes[which];
+                    let value=sort_attribute(volume,decode(row.hit).1 as u32,request.sort);
                     if last_progress.elapsed()>=Duration::from_millis(250){
-                        progress(shared,sender,&volume.root,total as usize,IndexPhase::Attributes,volume.mft);
+                        progress(shared,sender,&volume.root,candidates.len(),IndexPhase::Attributes,volume.mft);
                         last_progress=Instant::now();
                     }
                     value
+                };
+                candidates.try_reserve(1)?;
+                candidates.push(RankedRow{hit:row.hit,value});
+                if candidates.len()>=trim_at{
+                    candidates.select_nth_unstable_by(prefix,|a,b|compare_rows(volumes,request.sort,a,b));
+                    candidates.truncate(prefix);
                 }
-            };
-            candidates.try_reserve(1)?;
-            candidates.push(RankedRow{hit:((which as u64)<<32)|u64::from(row),value});
-            if candidates.len()>=trim_at{
-                candidates.select_nth_unstable_by(prefix,|a,b|compare_rows(volumes,request.sort,a,b));
-                candidates.truncate(prefix);
             }
         }
     }
@@ -391,6 +409,7 @@ fn execute_inner(core:&Core,options:&SearchOptions,roots:Option<&[PathBuf]>,shar
     Ok(())
 }
 struct RankedRow{hit:u64,value:u64}
+#[derive(Default)]struct MatchPart{rows:Vec<RankedRow>,scanned:u64,total:u64,#[cfg(test)]seen:Vec<usize>}
 
 fn sort_attribute(volume:&mut VolumeIndex,row:u32,sort:everything::SearchSort)->u64{
     let size_sort=matches!(sort,everything::SearchSort::SizeDesc|everything::SearchSort::SizeAsc);

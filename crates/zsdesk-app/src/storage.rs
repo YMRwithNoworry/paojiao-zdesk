@@ -183,6 +183,7 @@ fn save_window_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
         next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
         next.ui.file_colors.clone_from(&saved.ui.file_colors);
+        next.ui.columns.clone_from(&saved.ui.columns);
         next.ui.hide_file_colors=saved.ui.hide_file_colors;
         next.ui.preview_width=saved.ui.preview_width;
         next.ui.single_click_blank_up=saved.ui.single_click_blank_up;

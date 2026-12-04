@@ -127,6 +127,7 @@ pub struct ExplorerBrowserHost {
     streamed_results_used: Cell<bool>,
     results_active: Rc<Cell<bool>>,
     results_location: Rc<RefCell<Option<ShellLocation>>>,
+    results_columns: ResultsColumns,
     search_materializing_until: Cell<Option<std::time::Instant>>,
     search_metrics:Cell<SearchMaterializationMetrics>,
     bounds:Cell<RECT>,
@@ -156,6 +157,12 @@ impl ExplorerBrowserHost {
         }
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         unsafe { self.browser.SetPropertyBag(windows::core::PCWSTR(name.as_ptr())) }
+    }
+
+    /// Columns, order and widths for the next search results view. An empty
+    /// list keeps the built-in name/folder/modified/size layout.
+    pub fn set_results_columns(&self, columns: Vec<zsdesk_core::model::explorer::ViewColumn>, dpi: u32) {
+        *self.results_columns.borrow_mut() = (columns, dpi);
     }
 
     /// Creates a host that does not persist Shell-managed folder view settings.
@@ -202,6 +209,7 @@ impl ExplorerBrowserHost {
         let selection_revision = Rc::new(Cell::new(0u64));
         let results_active = Rc::new(Cell::new(false));
         let results_location = Rc::new(RefCell::new(None));
+        let results_columns: ResultsColumns = Rc::new(RefCell::new((Vec::new(),0)));
         let navigation_pending=Rc::new(Cell::new(true));
         let theme_generation=Rc::new(Cell::new(0u64));
         let this_pc = Rc::new(Cell::new(false));
@@ -249,6 +257,7 @@ impl ExplorerBrowserHost {
             selection_revision: selection_revision.clone(),
             results_active: results_active.clone(),
             results_location: results_location.clone(),
+            results_columns: results_columns.clone(),
             this_pc,
         }
         .into();
@@ -276,6 +285,7 @@ impl ExplorerBrowserHost {
             streamed_results_used: Cell::new(false),
             results_active,
             results_location,
+            results_columns,
             search_materializing_until: Cell::new(None),
             search_metrics:Cell::new(SearchMaterializationMetrics::default()),
             bounds:Cell::new(rect),
@@ -934,6 +944,7 @@ struct BrowserEvents {
     selection_revision: Rc<Cell<u64>>,
     results_active: Rc<Cell<bool>>,
     results_location: Rc<RefCell<Option<ShellLocation>>>,
+    results_columns: ResultsColumns,
     this_pc: Rc<Cell<bool>>,
 }
 
@@ -966,7 +977,7 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
             apply_picker_flags(view,&self.picker);
             if generation==self.theme_generation.get()&&self.navigation_pending.get(){view_background::install_pending(view,self.background.clone());}
             unsafe { super::menu::attach_view_menu(view, self.modern.clone()); }
-            if self.results_active.get() { configure_results_columns(view); }
+            if self.results_active.get() { configure_results_columns(view,&self.results_columns.borrow()); }
             if let Ok(folder)=view.cast::<IFolderView2>(){let _=super::view_state::sync_column_header(&folder);}
         }
         Ok(())
@@ -980,7 +991,7 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
         let generation=self.theme_generation.get();
         if let Some(browser) = self.browser.upgrade() {
             if let Ok(view) = unsafe { browser.GetCurrentView::<IShellView>() } {
-                if self.results_active.get(){configure_results_columns(&view);}
+                if self.results_active.get(){configure_results_columns(&view,&self.results_columns.borrow());}
                 if let Ok(folder)=view.cast::<IFolderView2>(){let _=super::view_state::sync_column_header(&folder);}
                 let matches=completed_view_matches(&view,pidl_folder,self.results_active.get());
                 let still_current=unsafe{browser.GetCurrentView::<IShellView>()}.ok().and_then(|current|current.cast::<IUnknown>().ok())
@@ -1029,7 +1040,10 @@ fn apply_picker_flags(view:&IShellView,picker:&RefCell<Option<(String,bool,bool)
     }
 }
 
-fn configure_results_columns(view: &IShellView)->bool {
+/// Saved results-view columns and the DPI of their widths.
+type ResultsColumns = Rc<RefCell<(Vec<zsdesk_core::model::explorer::ViewColumn>,u32)>>;
+
+fn configure_results_columns(view: &IShellView, saved: &(Vec<zsdesk_core::model::explorer::ViewColumn>,u32))->bool {
     // Presentation capability varies by Windows release; none of these
     // preferences may prevent the results folder from being usable.
     let Ok(folder) = view.cast::<IFolderView2>() else { return false };
@@ -1039,6 +1053,8 @@ fn configure_results_columns(view: &IShellView)->bool {
         let _=unsafe{folder.SetViewModeAndIconSize(FVM_DETAILS,16)};changed=true;
     }
     let _=super::view_state::sync_column_header(&folder);
+    // The user's own results layout (columns, order and widths) wins.
+    if !saved.0.is_empty() && super::view_state::apply_columns(view,&saved.0,saved.1,false) { return changed; }
     let Ok(columns) = view.cast::<IColumnManager>() else { return changed };
     let mut keys = Vec::new();
     for name in ["System.ItemNameDisplay", "System.ItemFolderPathDisplay", "System.DateModified", "System.Size"] {
@@ -1051,7 +1067,17 @@ fn configure_results_columns(view: &IShellView)->bool {
     let same=unsafe{columns.GetColumnCount(windows::Win32::UI::Shell::CM_ENUM_VISIBLE)}.is_ok_and(|count|count as usize==keys.len())
         &&unsafe{columns.GetColumns(windows::Win32::UI::Shell::CM_ENUM_VISIBLE,&mut current)}.is_ok()
         &&current.iter().zip(&keys).all(|(a,b)|a.fmtid==b.fmtid&&a.pid==b.pid);
-    if !same{let _=unsafe{columns.SetColumns(&keys)};changed=true;}changed
+    if !same{
+        let _=unsafe{columns.SetColumns(&keys)};changed=true;
+        // Explorer's results defaults truncate both name and folder; start readable.
+        let dpi=unsafe{view.GetWindow()}.ok().map(|w|unsafe{windows::Win32::UI::HiDpi::GetDpiForWindow(w)}).filter(|d|*d>0).unwrap_or(96);
+        for (key,width) in keys.iter().zip([280u32,360,150,90]) {
+            let info=windows::Win32::UI::Shell::CM_COLUMNINFO{cbSize:std::mem::size_of::<windows::Win32::UI::Shell::CM_COLUMNINFO>() as u32,
+                dwMask:windows::Win32::UI::Shell::CM_MASK_WIDTH.0 as u32,uWidth:width*dpi/96,..Default::default()};
+            let _=unsafe{columns.SetColumnInfo(key,&info)};
+        }
+    }
+    changed
 }
 
 fn owned_browser_container(parent:HWND,window:HWND)->bool{
