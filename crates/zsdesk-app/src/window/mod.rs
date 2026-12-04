@@ -18,6 +18,7 @@ mod navigation;
 mod address_input;
 pub(crate) mod archive_actions;
 mod terminal;
+mod custom_commands;
 mod quick_preview;
 mod folder_preview;
 mod folder_contents;
@@ -535,6 +536,7 @@ struct WindowState {
     view_status: ViewStatus,
     view_mode: (i32, i32),
     bookmark_widths: Vec<i32>,
+    custom_command_widths: Vec<i32>,
     bookmark_order:Vec<usize>,
     drop_registration: Option<DropRegistration>,
     drop_zones: Rc<Cell<DropZones>>,
@@ -588,7 +590,7 @@ impl WindowState {
             crumbs: Vec::new(), crumb_slots: Vec::new(), crumbs_for: None, address_editing: false, open_chevron: None,
             hover: Hit::None, hover_crumb: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
-            icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(),bookmark_order:Vec::new(),
+            icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
             pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(), status: String::new(),
             launch_selection, launch_selections:Vec::new(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
@@ -746,7 +748,7 @@ impl WindowState {
             show_tab_list:self.session.ui.tab_count_button_visible(),
             show_tree: self.session.ui.show_tree && self.tree.is_some() && (!self.session.ui.show_preview || width>=self.s(if self.session.ui.tab_placement==zsdesk_core::model::explorer::TabPlacement::Top{900}else{1110})), tree_width: self.s(self.session.ui.tree_width),
             show_bookmarks: self.session.ui.show_bookmarks,bookmarks_on_right:self.session.ui.bookmarks_on_right,bookmark_dropdown:self.session.ui.bookmark_display==zsdesk_core::model::explorer::BookmarkDisplay::Dropdown,bookmarks_width:self.s(self.session.ui.bookmarks_width),
-            status_bar: true, bookmark_widths: &self.bookmark_widths,
+            status_bar: true, bookmark_widths: &self.bookmark_widths, custom_command_widths: &self.custom_command_widths,
         };
         let mut layout=ChromeLayout::new(&input);
         layout.retain_tab_viewport(&self.layout,self.session.tabs.len(),self.session.active_tab);

@@ -194,6 +194,111 @@ impl Icon<'_, '_> {
         }
     }
 
+    /// Icons offered for user-defined command-bar buttons; keys come from
+    /// `zsdesk_core::model::explorer::CUSTOM_COMMAND_ICONS`. Unknown keys draw
+    /// the terminal icon.
+    pub(super) fn custom(&self, key: &str) {
+        let (ink, accent) = (self.ink, self.accent);
+        let circle = |cx: f32, cy: f32, r: f32, color: Color| self.outline(cx - r, cy - r, 2. * r, 2. * r, r, color);
+        let dot = |cx: f32, cy: f32, r: f32, color: Color| self.cv.round(self.box_at(cx - r, cy - r, 2. * r, 2. * r), self.rect.w / 16. * r, color);
+        match key {
+            "code" => {
+                self.line(&[(5., 4.), (1.5, 8.), (5., 12.)], ink);
+                self.line(&[(11., 4.), (14.5, 8.), (11., 12.)], ink);
+                self.line(&[(9.5, 2.5), (6.5, 13.5)], accent);
+            }
+            "sparkle" => {
+                self.line(&[(6.5, 1.), (8., 5.), (12., 6.5), (8., 8.), (6.5, 12.), (5., 8.), (1., 6.5), (5., 5.), (6.5, 1.)], accent);
+                self.line(&[(12.5, 10.), (12.5, 15.)], ink);
+                self.line(&[(10., 12.5), (15., 12.5)], ink);
+            }
+            "robot" => {
+                self.outline(1.5, 5., 13., 9.5, 2.5, ink);
+                self.line(&[(8., 5.), (8., 2.5)], ink);
+                dot(8., 2., 1., ink);
+                dot(5.5, 9.5, 1.2, accent);
+                dot(10.5, 9.5, 1.2, accent);
+            }
+            "play" => {
+                self.line(&[(4., 2.), (13.5, 8.), (4., 14.), (4., 2.)], ink);
+                self.line(&[(6.5, 6.), (9.5, 8.), (6.5, 10.)], accent);
+            }
+            "bolt" => self.line(&[(9.5, 1.), (3.5, 9.), (8., 9.), (6.5, 15.), (12.5, 7.), (8., 7.), (9.5, 1.)], accent),
+            "gear" => {
+                circle(8., 8., 4.5, ink);
+                circle(8., 8., 1.8, accent);
+                for step in 0..8 {
+                    let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                    let (sin, cos) = angle.sin_cos();
+                    self.line(&[(8. + 4.5 * cos, 8. + 4.5 * sin), (8. + 7. * cos, 8. + 7. * sin)], ink);
+                }
+            }
+            "wrench" => {
+                self.line(&[(1.5, 14.5), (8., 8.)], ink);
+                self.line(&[(9., 1.5), (7.5, 3.5), (8., 6.5), (10., 8.), (12.5, 8.5), (14.5, 7.)], accent);
+                self.line(&[(9., 1.5), (11.5, 1.5), (11., 4.5), (12., 5.), (14.5, 4.5), (14.5, 7.)], accent);
+            }
+            "git" => {
+                circle(4.5, 3., 1.8, ink);
+                circle(4.5, 13., 1.8, ink);
+                circle(11.5, 5.5, 1.8, accent);
+                self.line(&[(4.5, 4.8), (4.5, 11.2)], ink);
+                self.line(&[(11.5, 7.3), (11.5, 8.5), (9., 10.5), (6., 11.5)], accent);
+            }
+            "package" => {
+                self.line(&[(8., 1.), (15., 4.5), (15., 11.5), (8., 15.), (1., 11.5), (1., 4.5), (8., 1.)], ink);
+                self.line(&[(1., 4.5), (8., 8.), (15., 4.5)], ink);
+                self.line(&[(8., 8.), (8., 15.)], ink);
+                self.line(&[(4.5, 2.75), (11.5, 6.25)], accent);
+            }
+            "globe" => {
+                circle(8., 8., 7., ink);
+                self.outline(4.5, 1., 7., 14., 3.5, accent);
+                self.line(&[(1., 8.), (15., 8.)], accent);
+            }
+            "bug" => {
+                self.outline(4.5, 4., 7., 11., 3.5, ink);
+                for (a, b) in [((1.5, 7.), (4.5, 8.)), ((14.5, 7.), (11.5, 8.)), ((1.5, 12.5), (4.5, 11.5)), ((14.5, 12.5), (11.5, 11.5))] {
+                    self.line(&[a, b], ink);
+                }
+                self.line(&[(6.5, 4.5), (5., 1.5)], accent);
+                self.line(&[(9.5, 4.5), (11., 1.5)], accent);
+                self.line(&[(8., 7.), (8., 14.)], accent);
+            }
+            "script" => {
+                self.line(&[(3., 1.), (10., 1.), (13., 4.), (13., 15.), (3., 15.), (3., 1.)], ink);
+                self.line(&[(10., 1.), (10., 4.), (13., 4.)], ink);
+                self.line(&[(5.5, 7.5), (10.5, 7.5)], accent);
+                self.line(&[(5.5, 10.), (10.5, 10.)], accent);
+                self.line(&[(5.5, 12.5), (8.5, 12.5)], accent);
+            }
+            "star" => {
+                let points: Vec<(f32, f32)> = (0..=10).map(|i| {
+                    let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.;
+                    let radius = if i % 2 == 0 { 7. } else { 3. };
+                    (8. + radius * angle.cos(), 8.6 + radius * angle.sin())
+                }).collect();
+                self.line(&points, accent);
+            }
+            "folder" => {
+                self.line(&[(1., 5.), (1., 3.), (6., 3.), (8., 5.), (14., 5.), (15., 6.), (15., 14.), (1., 14.), (1., 5.)], ink);
+                self.line(&[(3., 6.5), (7., 6.5)], accent);
+            }
+            "rocket" => {
+                self.line(&[(8., 1.), (11., 5.), (11., 11.), (5., 11.), (5., 5.), (8., 1.)], ink);
+                self.line(&[(5., 7.5), (2.5, 10.5), (2.5, 13.), (5., 11.)], ink);
+                self.line(&[(11., 7.5), (13.5, 10.5), (13.5, 13.), (11., 11.)], ink);
+                circle(8., 6.5, 1.3, accent);
+                self.line(&[(6.8, 12.5), (8., 15.), (9.2, 12.5)], accent);
+            }
+            _ => {
+                self.outline(1., 2., 14., 12., 2., ink);
+                self.line(&[(4., 6.), (6.5, 8.), (4., 10.)], accent);
+                self.line(&[(8., 10.5), (12., 10.5)], ink);
+            }
+        }
+    }
+
     pub fn body(&self, verb: &str) -> bool {
         let (ink, blue) = (self.ink, self.accent);
         match verb {
