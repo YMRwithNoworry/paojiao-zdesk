@@ -94,14 +94,29 @@ fn glob(pattern:&[char],text:&str)->bool {
     }
     pattern[p..].iter().all(|c|*c=='*')
 }
+include!(concat!(env!("OUT_DIR"),"/pinyin_runs.rs"));
+static PINYIN_INITIALS:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/pinyin_initials.bin"));
+/// First byte of the character's primary plain pinyin reading (generated at build time).
+fn pinyin_initial(ch:char)->Option<u8>{
+    let code=ch as u32;
+    let run=PINYIN_RUNS.partition_point(|(start,_,_)|*start<=code).checked_sub(1)?;
+    let (start,len,offset)=PINYIN_RUNS[run];
+    (code-start<len).then(||PINYIN_INITIALS[(offset+code-start) as usize])
+}
 fn initials_match(query:&str,name:&str)->bool{
-    use pinyin::ToPinyin;
     if query.is_empty()||!query.bytes().all(|c|c.is_ascii_alphanumeric()){return false;}
-    let initials:String=name.chars().map(|ch|ch.to_pinyin().map(|p|p.plain().as_bytes()[0]as char).unwrap_or(ch)).collect();
+    let initials:String=name.chars().map(|ch|pinyin_initial(ch).map_or(ch,char::from)).collect();
     initials.contains(query)
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn generated_initials_match_the_pinyin_tables(){
+        use pinyin::ToPinyin;
+        for code in 0..=0x10FFFFu32 {
+            let Some(ch)=char::from_u32(code) else{continue;};
+            assert_eq!(pinyin_initial(ch),ch.to_pinyin().map(|p|p.plain().as_bytes()[0]),"U+{code:04X}");
+        }
+    }
     #[test]fn type_scope_group_and_negation_do_not_escape(){
         let query=Query::parse(r#""e:\资料\" ext:pdf;docx <合同 | 图纸> !草稿"#,false).unwrap();
         assert!(query.matches("工程合同.pdf",false,r"e:\资料\工程合同.pdf"));

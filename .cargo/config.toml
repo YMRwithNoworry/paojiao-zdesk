@@ -1,0 +1,5 @@
+# Link the MSVC C/C++ runtime statically: ZSDesk.exe then needs no
+# msvcp140/vcruntime140 DLLs beside it. scripts/package.ps1 passes the same
+# flag through CARGO_ENCODED_RUSTFLAGS, which replaces this setting there.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
