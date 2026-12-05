@@ -156,32 +156,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --release -p zsdesk-app --no-default-features --features desktop-box
           exit $LASTEXITCODE
-      - name: Fetch pinned Everything runtime
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        working-directory: zsdesk
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pinPath = Join-Path $PWD 'packaging/engines/everything.json'
-          $pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json -AsHashtable
-          $archive = Join-Path $env:RUNNER_TEMP "Everything-$($pin.version).zip"
-          $extract = Join-Path $env:RUNNER_TEMP "Everything-$($pin.version)-extract"
-          $everything = Join-Path $env:RUNNER_TEMP 'ZSDesk-everything'
-          Invoke-WebRequest -Uri $pin.source_url -OutFile $archive
-          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin.archive_sha256) { throw 'Everything archive checksum mismatch' }
-          Expand-Archive -LiteralPath $archive -DestinationPath $extract
-          New-Item -ItemType Directory -Path $everything | Out-Null
-          Copy-Item -LiteralPath (Join-Path $extract 'everything.exe') -Destination (Join-Path $everything 'Everything.exe')
-          Copy-Item -LiteralPath (Join-Path $extract 'Everything.lng') -Destination (Join-Path $everything 'Everything.lng')
-          Invoke-WebRequest -Uri $pin.license_url -OutFile (Join-Path $everything 'License.txt')
-          Copy-Item -LiteralPath $pinPath -Destination (Join-Path $everything 'manifest.json')
-          foreach ($name in @('Everything.exe', 'Everything.lng', 'License.txt')) {
-            $file = Get-Item -LiteralPath (Join-Path $everything $name)
-            $expected = $pin.files[$name]
-            if ($file.Length -ne $expected.bytes -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected.sha256) { throw "Everything file identity mismatch: $name" }
-          }
-          $actualVersion = (Get-Item -LiteralPath (Join-Path $everything 'Everything.exe')).VersionInfo.ProductVersion
-          if ($actualVersion -ne $pin.version) { throw 'Everything executable version differs from its manifest' }
       - name: Package all Windows editions
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         working-directory: zsdesk
@@ -212,7 +186,7 @@ jobs:
           $output = Join-Path $env:RUNNER_TEMP 'ZSDesk-release'
           & .\native\routing\build.ps1 -OutputDir $routing -BuildDir $routingBuild
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\scripts\package.ps1 -WorkDir $work -TargetDir $env:CARGO_TARGET_DIR -OutputDir $output -RoutingDir $routing -EverythingDir (Join-Path $env:RUNNER_TEMP 'ZSDesk-everything') -InnoCompiler $innoCompiler
+          & .\scripts\package.ps1 -WorkDir $work -TargetDir $env:CARGO_TARGET_DIR -OutputDir $output -RoutingDir $routing -InnoCompiler $innoCompiler
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $artifacts = @(Get-ChildItem -LiteralPath $output -File | Where-Object { $_.Name -match '^ZSDesk-\d+\.\d+\.\d+-(standard|network|desktop|full|themed|desktop-box)-x64(\.zip|-setup\.exe)$' } | Sort-Object Name)
           if ($artifacts.Count -ne 12) { throw 'Expected a ZIP and installer for each of the six editions' }
