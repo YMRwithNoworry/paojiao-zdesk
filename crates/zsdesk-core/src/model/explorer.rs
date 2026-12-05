@@ -173,6 +173,39 @@ pub struct ShellViewState {
     pub column_dpi: u32,
 }
 
+/// Detail-column layouts shared by every window of a profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ColumnPreferences {
+    /// Columns applied to file-system folders; empty keeps each folder type's Shell default.
+    pub folder_default: Vec<ViewColumn>,
+    pub folder_default_dpi: u32,
+    /// Folders whose columns were changed away from `folder_default`.
+    pub custom_folders: std::collections::BTreeSet<PathBuf>,
+    /// Columns, order and widths of the search results view.
+    pub search_results: Vec<ViewColumn>,
+    pub search_results_dpi: u32,
+}
+impl ColumnPreferences {
+    pub const MAX_CUSTOM_FOLDERS: usize = 2048;
+    pub fn folder_key(path: &std::path::Path) -> PathBuf {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase())
+    }
+    pub fn uses_folder_default(&self, path: &std::path::Path) -> bool {
+        !self.folder_default.is_empty() && !self.custom_folders.contains(&Self::folder_key(path))
+    }
+    /// Records whether a folder keeps the default column set. Returns true when changed.
+    pub fn note_folder_columns(&mut self, path: &std::path::Path, columns: &[ViewColumn]) -> bool {
+        if self.folder_default.is_empty() || columns.is_empty() { return false; }
+        let key = Self::folder_key(path);
+        let same = columns.len() == self.folder_default.len()
+            && columns.iter().zip(&self.folder_default).all(|(a, b)| a.key == b.key);
+        if same { self.custom_folders.remove(&key) }
+        else if self.custom_folders.len() < Self::MAX_CUSTOM_FOLDERS { self.custom_folders.insert(key) }
+        else { false }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
     pub id: u64,
@@ -231,10 +264,75 @@ impl CommandBarItem {
 pub struct CommandBarPreferences {
     pub visible: bool,
     pub hidden_items: Vec<CommandBarItem>,
+    /// User-defined buttons, shown in their own group before "More".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomCommand>,
 }
 
 impl Default for CommandBarPreferences {
-    fn default() -> Self { Self { visible: true, hidden_items: Vec::new() } }
+    fn default() -> Self { Self { visible: true, hidden_items: Vec::new(), custom: Vec::new() } }
+}
+
+/// Built-in outline icons for custom command buttons: (key, Chinese label).
+pub const CUSTOM_COMMAND_ICONS: &[(&str, &str)] = &[
+    ("terminal", "终端"), ("code", "代码"), ("sparkle", "AI / 星光"), ("robot", "机器人"),
+    ("play", "运行"), ("bolt", "闪电"), ("gear", "齿轮"), ("wrench", "工具"),
+    ("git", "Git 分支"), ("package", "包 / 构建"), ("globe", "网页"), ("bug", "调试"),
+    ("script", "脚本"), ("star", "星标"), ("folder", "文件夹"), ("rocket", "发布"),
+];
+
+/// Shell that interprets a custom command line.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomCommandShell { #[default] PowerShell, WindowsPowerShell, Cmd }
+
+/// How the command's process is presented.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomCommandWindow {
+    /// New console window that stays open afterwards (interactive tools such as codex).
+    #[default]
+    KeepOpen,
+    /// New console window that closes when the command exits.
+    CloseOnExit,
+    /// No window; output is discarded.
+    Hidden,
+}
+
+/// A command-bar button that runs a shell command in the current folder.
+/// `command` may contain variables such as `{dir}`, `{file}` and `{files}`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomCommand {
+    pub name: String,
+    pub icon: String,
+    pub command: String,
+    pub shell: CustomCommandShell,
+    pub window: CustomCommandWindow,
+    /// Show the name beside the icon when the bar has room.
+    pub show_label: bool,
+}
+
+/// Ready-made custom commands offered in the "add from template" menu:
+/// (menu id suffix, menu label, command).
+pub fn custom_command_templates() -> Vec<(&'static str, &'static str, CustomCommand)> {
+    let make = |name: &str, icon: &str, command: &str, shell: CustomCommandShell, window: CustomCommandWindow| CustomCommand {
+        name: name.into(), icon: icon.into(), command: command.into(), shell, window, show_label: true };
+    use CustomCommandShell::*; use CustomCommandWindow::*;
+    vec![
+        ("codex", "Codex（在当前文件夹打开）", make("Codex", "sparkle", "codex", PowerShell, KeepOpen)),
+        ("codex-task", "Codex 任务（运行时输入要做的事）", make("Codex 任务", "robot", "codex \"{input:要让 Codex 在这个文件夹里做什么？}\"", PowerShell, KeepOpen)),
+        ("claude", "Claude Code", make("Claude", "star", "claude", PowerShell, KeepOpen)),
+        ("vscode", "用 VS Code 打开当前文件夹", make("VS Code", "code", "code .", Cmd, Hidden)),
+        ("git-status", "Git 状态", make("Git", "git", "git status", PowerShell, KeepOpen)),
+    ]
+}
+
+impl Default for CustomCommand {
+    fn default() -> Self {
+        Self { name: String::new(), icon: "terminal".into(), command: String::new(), shell: CustomCommandShell::default(),
+            window: CustomCommandWindow::default(), show_label: true }
+    }
 }
 
 impl CommandBarPreferences {
@@ -340,6 +438,14 @@ impl NavigationDivider {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TabStyle {
+    pub radius: Option<u8>,
+    pub selected_color: Option<[u8;3]>,
+    pub inactive_color: Option<[u8;3]>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExplorerUi {
@@ -364,6 +470,7 @@ pub struct ExplorerUi {
     pub show_tab_list: bool,
     /// Opt-in stronger selected-tab appearance; legacy profiles keep the existing style.
     pub tab_selection_emphasis: bool,
+    pub tab_style: TabStyle,
     pub mouse_gestures: bool,
     /// Show view-local totals; native calculation is available without an index.
     pub everything_folder_sizes: bool,
@@ -379,10 +486,17 @@ pub struct ExplorerUi {
     pub bookmarks_width: i32,
     pub explorer_tray: bool,
     pub show_preview: bool,
+    pub preview_width: Option<i32>,
+    pub file_colors: std::collections::BTreeMap<PathBuf,u8>,
+    pub hide_file_colors: bool,
+    pub local_shortcuts: std::collections::BTreeMap<u16,String>,
     pub show_details: bool,
+    pub columns: ColumnPreferences,
     pub command_bar: CommandBarPreferences,
     pub context_menu: ContextMenuPreferences,
     pub search_all_files: bool,
+    pub search_switch_scope: bool,
+    pub search_applications: bool,
     pub search_backend: SearchBackendPreference,
     /// False for profiles written before backend choice was surfaced in settings.
     pub search_backend_configured: bool,
@@ -403,6 +517,7 @@ pub struct ExplorerUi {
     pub file_dialog_takeover: bool,
     pub preview_provider: PreviewProviderPreference,
     pub navigation_auto_expand: Option<bool>,
+    pub navigation_show_libraries: Option<bool>,
     pub navigation_show_recycle_bin: bool,
     pub navigation_show_network: bool,
     pub navigation_expand_this_pc: Option<bool>,
@@ -412,7 +527,8 @@ pub struct ExplorerUi {
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SearchPreferences {
-    pub backend:SearchBackendPreference,pub backend_configured:bool,pub include_development:bool,pub index_metadata:bool,pub pinyin_initials:bool,
+    pub applications:bool,pub all_files:bool,pub switch_scope:bool,
+    pub backend:SearchBackendPreference,pub include_development:bool,pub index_metadata:bool,pub pinyin_initials:bool,
     pub idle_seconds:u32,pub everything_executable:Option<PathBuf>,pub folder_sizes:bool,
 }
 impl ExplorerUi{
@@ -420,10 +536,10 @@ impl ExplorerUi{
         ((monitor_dpi.max(96) as u64*u64::from(self.interface_text_percent.clamp(100,150))+50)/100).min(u32::MAX as u64) as u32
     }
     pub fn tab_count_button_visible(&self)->bool{self.show_tab_count&&self.show_tab_list}
-    pub fn search_preferences(&self)->SearchPreferences{SearchPreferences{backend:self.search_backend,backend_configured:self.search_backend_configured,include_development:self.search_include_development,
+    pub fn search_preferences(&self)->SearchPreferences{SearchPreferences{applications:self.search_applications,all_files:self.search_all_files,switch_scope:self.search_switch_scope,backend:self.search_backend,include_development:self.search_include_development,
         index_metadata:self.search_index_metadata,pinyin_initials:self.search_pinyin_initials,idle_seconds:self.search_idle_seconds,
         everything_executable:self.everything_executable.clone(),folder_sizes:self.everything_folder_sizes}}
-    pub fn apply_search_preferences(&mut self,prefs:&SearchPreferences){self.search_backend=prefs.backend;self.search_backend_configured=prefs.backend_configured;self.search_include_development=prefs.include_development;
+    pub fn apply_search_preferences(&mut self,prefs:&SearchPreferences){self.search_applications=prefs.applications;self.search_all_files=prefs.all_files;self.search_switch_scope=prefs.switch_scope;self.search_backend=prefs.backend;self.search_include_development=prefs.include_development;
         self.search_index_metadata=prefs.index_metadata;self.search_pinyin_initials=prefs.pinyin_initials;self.search_idle_seconds=prefs.idle_seconds;
         self.everything_executable=prefs.everything_executable.clone();self.everything_folder_sizes=prefs.folder_sizes;}
 }
@@ -432,17 +548,17 @@ impl Default for ExplorerUi {
     fn default() -> Self {
         Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dual_pane:false, folder_layouts:Default::default(), pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, mouse_gestures:true, everything_folder_sizes:false,
-            close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,
-            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, show_details: false,
+            close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
+            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
-            search_all_files: true, search_backend: SearchBackendPreference::Everything, search_backend_configured:false, space_preview: true,
+            search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, search_backend_configured:false, space_preview: true,
             search_include_development:false,search_index_metadata:false,search_pinyin_initials:false,search_idle_seconds:300,
             everything_executable:None,
             hover_preview: false, archives_open_externally: false, preview_provider: PreviewProviderPreference::System,
             forward_unhandled_windows: true,
             forward_while_running: false,
             file_dialog_takeover: true,
-            navigation_auto_expand: None,navigation_show_recycle_bin:true,navigation_show_network:true,navigation_expand_this_pc:None,
+            navigation_auto_expand: None,navigation_show_libraries:None,navigation_show_recycle_bin:true,navigation_show_network:true,navigation_expand_this_pc:None,
             appearance: AppearancePreferences::default(),
             window: None }
     }
@@ -497,6 +613,12 @@ impl Default for ExplorerSession {
 }
 
 impl ExplorerSession {
+    pub fn retain_locked_tabs(&mut self) {
+        self.tabs.retain(|tab|tab.locked);
+        self.secondary_pane.tabs.retain(|tab|tab.locked);
+        self.secondary_pane.active_tab=self.secondary_pane.active_tab.min(self.secondary_pane.tabs.len().saturating_sub(1));
+        self.active_tab=0;
+    }
     /// Applied only when opening a window without an explicit Shell target.
     pub fn apply_startup_location(&mut self) {
         let location=match &self.ui.startup_location {
@@ -504,8 +626,10 @@ impl ExplorerSession {
             StartupLocation::ThisPc=>ShellLocation::ThisPc,
             StartupLocation::Folder(path)=>ShellLocation::Path(path.clone()),
         };
-        let id=self.take_id();self.tabs=vec![ExplorerTab::new(id,location)];self.active_tab=0;
-        self.secondary_pane=ExplorerPaneSession::default();
+        self.retain_locked_tabs();
+        if let Some(index)=self.tabs.iter().position(|tab|tab.current()==&location){self.active_tab=index;}else{
+            let id=self.take_id();self.tabs.push(ExplorerTab::new(id,location));self.active_tab=self.tabs.len()-1;
+        }
     }
 
     pub fn normalize(&mut self) {
@@ -718,6 +842,38 @@ mod tests {
     }
 
     #[test]
+    fn explicit_startup_keeps_locked_tabs_in_both_panes() {
+        let mut session=ExplorerSession::default();
+        let target=ShellLocation::Path(r"C:\projects".into());
+        let mut keep=ExplorerTab::new(17,target.clone());keep.locked=true;
+        session.tabs.push(keep.clone());
+        let mut secondary=ExplorerTab::new(23,ShellLocation::ThisPc);secondary.locked=true;
+        session.secondary_pane.tabs.push(secondary);
+        session.next_id=24;
+        session.ui.startup_location=StartupLocation::Folder(r"C:\projects".into());
+        session.apply_startup_location();
+        assert_eq!(session.tabs,vec![keep]);
+        assert_eq!(session.active_tab().current(),&target);
+        assert_eq!(session.secondary_pane.tabs.len(),1);
+        assert_eq!(session.secondary_pane.tabs[0].id,23);
+    }
+
+    #[test]
+    fn old_search_scopes_and_new_search_preferences_round_trip() {
+        for global in [false,true] {
+            let mut ui:ExplorerUi=serde_json::from_value(serde_json::json!({"search_all_files":global})).unwrap();
+            assert_eq!(ui.search_all_files,global);
+            assert!(!ui.search_switch_scope && !ui.search_applications);
+            ui.search_switch_scope=true;ui.search_applications=true;
+            let mut copy=ExplorerUi::default();
+            copy.apply_search_preferences(&ui.search_preferences());
+            assert_eq!(copy.search_preferences(),ui.search_preferences());
+            let saved:ExplorerUi=serde_json::from_value(serde_json::to_value(copy).unwrap()).unwrap();
+            assert!(saved.search_switch_scope&&saved.search_applications);
+        }
+    }
+
+    #[test]
     fn older_ui_preferences_keep_new_defaults_without_losing_existing_choices() {
         let old = r#"{"show_tree":false,"tree_width":268,"show_bookmarks":false,"show_preview":true,"show_details":false,"window":null}"#;
         let ui: ExplorerUi = serde_json::from_str(old).unwrap();
@@ -761,7 +917,7 @@ mod tests {
         assert_eq!(ui.tree_width, 271);
         assert!(!ui.space_preview && !ui.hover_preview && ui.navigation_auto_expand.is_none());
         assert_eq!(ui.appearance, AppearancePreferences::default());
-        assert_eq!(ui.search_backend, SearchBackendPreference::Everything);
+        assert_eq!(ui.search_backend, SearchBackendPreference::NativeNtfs);
         assert!(!ui.dual_pane && !ui.everything_folder_sizes);
         assert!(ui.close_window_on_last_tab && ui.show_tab_count);
         assert!(ui.navigation_show_recycle_bin && ui.navigation_show_network);

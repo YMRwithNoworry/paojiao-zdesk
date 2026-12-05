@@ -19,7 +19,7 @@ fn leaves_results(role:BrowserRole,pending_search:bool,target:&ShellLocation)->b
 
 impl WindowState {
     pub(super) fn navigation_tree_options(&self)->zsdesk_windows::shell::NamespaceTreeOptions {
-        zsdesk_windows::shell::NamespaceTreeOptions{show_recycle_bin:self.session.ui.navigation_show_recycle_bin,
+        zsdesk_windows::shell::NamespaceTreeOptions{show_libraries:self.session.ui.navigation_show_libraries,show_recycle_bin:self.session.ui.navigation_show_recycle_bin,
             show_network:self.session.ui.navigation_show_network,expand_this_pc:self.session.ui.navigation_expand_this_pc}
     }
     pub(super) fn rebuild_navigation_tree(&mut self) {
@@ -50,14 +50,24 @@ impl WindowState {
         if let Some(index)=index {unsafe {self.select_tab(index);}}
         else {unsafe {self.new_tab(request.location);}}
     }
+    unsafe fn drain_open_requests(&mut self) {
+        // Opening the already-active folder starts no navigation and produces
+        // no completion event. Dispatch every waiting request; open_requested
+        // requeues it in its destination pane if that pane is still navigating.
+        let waiting=std::mem::take(&mut self.open_requests);
+        for request in waiting {unsafe{self.open_requested(request);}}
+    }
     pub(super) unsafe fn capture_active(&mut self) {
         if self.pending.is_some() {return;}
         let Some(id)=self.shown_tab else {return;};
         let mut snapshot=self.browser.as_ref().and_then(|b|unsafe {b.capture_view()});
         if !self.background_pane{if let Some(view)=snapshot.as_mut(){self.columns.preserve_tab_view(view);}}
+        if let Some(view)=snapshot.as_ref(){self.remember_columns(id,view);}
         if let Some(tab)=self.session.tabs.iter_mut().find(|t|t.id==id) {tab.view=snapshot;}
     }
     pub(super) unsafe fn request_navigation(&mut self,request:NavigationRequest) {
+        self.selected_color=None;
+        if self.folder_filter.as_ref().is_some_and(|f|f.source==self.browser_source){self.folder_filter=None;}
         self.deferred_selection=None;
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         zsdesk_windows::shell::file_transfer::clear_origin(self.view_hwnd);
@@ -81,10 +91,16 @@ impl WindowState {
         // Invalidate the old query before clearing/replacing its native view.
         self.cancel_fast_search();
         let global=matches!(&target,ShellLocation::Search{..});
-        if global && self.browser_role==BrowserRole::Ordinary{
+        let recycle=matches!(&target,ShellLocation::Shell{parsing_name,..} if zsdesk_windows::shell::is_recycle_bin_name(parsing_name));
+        if (global && self.browser_role==BrowserRole::Ordinary) || (self.browser_role==BrowserRole::RecycleBin && !recycle){
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法创建搜索结果视图：{error}", error=error));unsafe{self.navigation_failed();}return;}
         }
-        self.browser_role=if global{BrowserRole::Results}else{BrowserRole::Ordinary};
+        if let Some(browser) = &self.browser { browser.use_list_renderer(self.session.ui.interface_text_percent != 100); }
+        self.browser_role=if global{BrowserRole::Results}else if recycle{BrowserRole::RecycleBin}else{BrowserRole::Ordinary};
+        if global { if let Some(browser)=&self.browser {
+            let saved=&self.session.ui.columns;
+            browser.set_results_columns(saved.search_results.clone(),saved.search_results_dpi);
+        } }
         let result=self.browser.as_ref().map(|b|unsafe {b.navigate(&target)});
         if !matches!(result,Some(Ok(()))) {unsafe {self.navigation_failed();}return;}
         unsafe {self.update_address();}
@@ -154,7 +170,7 @@ impl WindowState {
             // Leaving the results: forget the scope and clear the box (unless typing).
             self.search_scope=None; self.search_result=None;
             self.search_controls_mut().origin = None;
-            let scope=if self.session.ui.search_all_files&&!location.as_path().is_some_and(crate::fast_search::network::is_remote){None}else{super::integrated_search::font_scope::folder_scope(&location)};
+            let scope=super::integrated_search::default_scope(&self.session.ui,&location);
             self.search_controls_mut().scope=scope;
             if !self.background_pane && unsafe {GetFocus()}!=self.search_edit {
                 self.search_controls_mut().draft = Some(String::new());
@@ -172,6 +188,9 @@ impl WindowState {
                 self.shown_tab=Some(request.tab.id);
                 self.session.tabs[index]=request.tab;
                 if self.queued.is_none() {
+                    if self.session.tabs[index].view.as_ref().is_none_or(|view|view.columns.is_empty()) {
+                        self.apply_default_columns(index);
+                    }
                     if let (Some(browser),Some(view))=(&self.browser,&self.session.tabs[index].view) {
                         unsafe {browser.restore_view(view);}
                     }
@@ -205,11 +224,11 @@ impl WindowState {
             }
             self.theme_children();
             self.refresh_status();
-            if completed_request{if let ShellLocation::Search{query,..}=&current{self.start_fast_search(query);}}
+            if completed_request{if let ShellLocation::Search{query,..}=&current{self.start_fast_search(query);super::context_menu::schedule_prewarm(self.hwnd);}}
             self.relayout();self.position_children();
         }
         if let Some(request)=self.queued.take() {unsafe {self.request_navigation(request);}}
-        else if let Some(request)=self.open_requests.pop_front(){unsafe {self.open_requested(request);}}
+        else {unsafe{self.drain_open_requests();}}
     }
     pub(super) unsafe fn navigation_failed(&mut self) {
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
@@ -226,7 +245,7 @@ impl WindowState {
         unsafe {self.rebuild_tabs();}
         if self.queued.is_none(){if let Some(identity)=self.identity_for_source(self.browser_source){let _=zsdesk_windows::shell::file_transfer::bind_origin(self.view_hwnd,identity.source,identity.tab,identity.epoch);}}
         if let Some(request)=self.queued.take() {unsafe {self.request_navigation(request);}}
-        else if let Some(request)=self.open_requests.pop_front(){unsafe {self.open_requested(request);}}
+        else {unsafe{self.drain_open_requests();}}
     }
     pub(super) unsafe fn new_tab(&mut self,location:ShellLocation) {
         unsafe {self.capture_active();}
@@ -309,7 +328,11 @@ impl WindowState {
             if self.crumbs.is_empty() {self.crumbs.push(zsdesk_windows::shell::Crumb{title:target.title(),location:target.clone()});}
             self.crumbs_for=Some(target.clone());
             self.layout_crumbs();
-            let cue=wide(&if self.session.ui.search_all_files {zsdesk_core::i18n::text("快速搜索全部本地磁盘").to_string()} else {zsdesk_core::tr_format!("搜索 {}", target.title())});
+            let scope=if self.search_panel.open{self.search_controls().scope}else{super::integrated_search::default_scope(&self.session.ui,&target)};
+            let cue=wide(&match scope {
+                Some(path) => zsdesk_core::tr_format!("搜索 {}", zsdesk_core::model::explorer::path_title(&path)),
+                None => zsdesk_core::i18n::text("快速搜索全部本地磁盘").to_string(),
+            });
             unsafe {SendMessageW(self.search_edit,EM_SETCUEBANNER,Some(WPARAM(1)),Some(LPARAM(cue.as_ptr() as isize)));}
         }
         // Switching tabs restores that tab's query; live typing owns the EDIT
@@ -467,6 +490,16 @@ fn parse_address_with(text:&str,lookup:impl Fn(&str)->Option<String>)->Option<Sh
         let host=text[6..].split(['/','\\']).next().unwrap_or("FTP").rsplit('@').next().unwrap_or("FTP").to_string();
         return Some(ShellLocation::Shell{pidl:None, parsing_name:text.into(),title:host});
     }
+    let server = text.strip_prefix(r"\\").or_else(|| {
+        text.get(..6).filter(|prefix| prefix.eq_ignore_ascii_case("smb://")).map(|_| &text[6..])
+    });
+    if let Some(server) = server {
+        let host = server.trim_end_matches(['/', '\\']);
+        if !host.is_empty() && !matches!(host, "." | ".." | "?")
+            && !host.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+            return Some(ShellLocation::Shell { pidl:None, parsing_name:format!(r"\\{host}"), title:host.to_owned() });
+        }
+    }
     if let Some(unc)=smb_to_unc(text) {return Some(ShellLocation::Path(unc));}
     if let Some(unc)=sftp_to_unc(text) {return Some(ShellLocation::Path(unc));}
     // Shell resolves availability; there is no synchronous filesystem probe on the UI thread.
@@ -557,6 +590,12 @@ pub(super) fn window_text(hwnd:HWND)->String {
                 assert!(parse_address(&text).is_some());assert!(sftp_to_unc(&text).is_none());}
         }}
     }
+    #[test] fn bare_server_names_open_the_namespace_and_shares_remain_paths(){
+        for text in [r"\\fnos",r"\\fnos\","smb://fnos/"] {
+            assert!(matches!(parse_address(text),Some(ShellLocation::Shell{parsing_name,..}) if parsing_name==r"\\fnos"));
+        }
+        assert_eq!(parse_address(r"\\fnos\share"),Some(ShellLocation::Path(PathBuf::from(r"\\fnos\share"))));
+    }
     #[test] fn address_accepts_shell_unc_and_quoted_paths_without_io() {
         assert_eq!(parse_address("  此电脑 "),Some(ShellLocation::ThisPc));
         assert_eq!(parse_address("\"D:\\not-yet-mounted\\folder\""),Some(ShellLocation::Path(PathBuf::from("D:\\not-yet-mounted\\folder"))));
@@ -618,6 +657,15 @@ pub(super) fn window_text(hwnd:HWND)->String {
 
 #[cfg(test)]mod results_exit_tests{
     use super::*;
+    #[test]fn repeated_opens_of_active_folder_cannot_strand_the_reveal_queue(){
+        let mut state=WindowState::new(ExplorerSession::default(),std::path::PathBuf::from("queue-test.json"),None,false);
+        for _ in 0..3{
+            state.open_requests.push_back(crate::instance::OpenRequest{location:ShellLocation::ThisPc,selection:None,selections:Vec::new()});
+        }
+        unsafe{state.drain_open_requests();}
+        assert!(state.open_requests.is_empty());
+        assert!(state.pending.is_none());
+    }
     #[test]fn folder_navigation_retires_results_drop_and_navigation_restrictions(){
         for target in [ShellLocation::ThisPc,ShellLocation::Path(PathBuf::from(r"E:\资料"))]{
             assert!(leaves_results(BrowserRole::Results,false,&target));
@@ -626,5 +674,44 @@ pub(super) fn window_text(hwnd:HWND)->String {
         }
         let search=ShellLocation::Search{query:"文件".into(),scope:None};
         assert!(!leaves_results(BrowserRole::Results,true,&search));
+    }
+}
+
+impl WindowState {
+    /// Opens a folder with the user's default detail columns, unless that
+    /// folder's columns were changed away from the default.
+    fn apply_default_columns(&self,index:usize) {
+        let prefs=&self.session.ui.columns;
+        let Some(path)=self.session.tabs.get(index).and_then(|tab|tab.current().as_path()) else {return;};
+        if !prefs.uses_folder_default(path) {return;}
+        if let Some(browser)=&self.browser {browser.apply_folder_columns(&prefs.folder_default,prefs.folder_default_dpi);}
+    }
+    /// Keeps the search results layout and per-folder column exceptions in the
+    /// shared profile, so every window and later searches reuse them.
+    fn remember_columns(&mut self,tab:u64,view:&zsdesk_core::model::explorer::ShellViewState) {
+        if view.columns.is_empty() || self.picker.is_some() {return;}
+        let Some(location)=self.session.tabs.iter().find(|t|t.id==tab).map(|t|t.current().clone()) else {return;};
+        let columns=view.columns.clone();let dpi=view.column_dpi;
+        let changed=match &location {
+            ShellLocation::Search{..} if self.browser_role==BrowserRole::Results => {
+                let prefs=&mut self.session.ui.columns;
+                if prefs.search_results==columns && prefs.search_results_dpi==dpi {false}
+                else {prefs.search_results=columns.clone();prefs.search_results_dpi=dpi;true}
+            }
+            location => match location.as_path() {
+                Some(path) => self.session.ui.columns.note_folder_columns(path,&columns),
+                None => false,
+            },
+        };
+        if !changed {return;}
+        let path=location.as_path().map(std::path::Path::to_path_buf);
+        let result=crate::storage::update_shared_ui(&self.config_path,|ui|{
+            match &path {
+                None => {ui.columns.search_results=columns;ui.columns.search_results_dpi=dpi;}
+                Some(path) => {ui.columns.note_folder_columns(path,&columns);}
+            }
+            ui.columns.clone()
+        });
+        if let Ok(columns)=result {self.session.ui.columns=columns;}
     }
 }

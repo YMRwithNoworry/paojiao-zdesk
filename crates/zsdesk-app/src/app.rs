@@ -86,7 +86,12 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
         if arg == "--apply-import" { opts.apply_import = true; continue; }
         if arg == "--classic-menu" { opts.classic = true; continue; }
         if arg == "--profile-dir" { opts.profile = Some(PathBuf::from(iter.next().context(zsdesk_core::i18n::text("缺少配置目录"))?)); continue; }
-        if arg == "--select" { opts.select = true; continue; }
+        if let Some(value) = arg.to_str().and_then(|s| s.get(..8).filter(|v| v.eq_ignore_ascii_case("/select,")).map(|_| &s[8..])) {
+            opts.select = true;
+            if !value.is_empty() && opts.target.replace(value.into()).is_some() { bail!("只能指定一个定位目标"); }
+            continue;
+        }
+        if arg == "--select" || arg.eq_ignore_ascii_case("/select") { opts.select = true; continue; }
         // Registered by system integration: behaves like a plain path argument.
         if arg == "--shell-open" {opts.shell_open=true; continue; }
         if arg == "--desktop" { if matches!(opts.mode, Mode::ImportTencent | Mode::QuickSearch(_)) { bail!("不能混用桌面和其他启动模式"); } if opts.mode == Mode::Explorer { opts.mode = Mode::Desktop(DesktopCommand::Show); } continue; }
@@ -205,7 +210,7 @@ pub fn shell_open_target() -> Option<OsString> {
 
 /// Used before parsing succeeds so malformed background commands never show UI.
 pub fn is_import_cli() -> bool {
-    std::env::args_os().skip(1).any(|arg| arg == "--import-tencent" || arg == "--import-report" || arg == "--apply-import" || arg == "--diagnostics" || arg == "--diagnostics-main" || arg == "--build-info" || arg == "--uninstall-integration" || arg == "--routing-apply" || arg == "--win-e-agent" || arg == "--win-e-agent-stop"
+    std::env::args_os().skip(1).any(|arg| arg == "--import-tencent" || arg == "--import-report" || arg == "--apply-import" || arg == "--diagnostics" || arg == "--diagnostics-main" || arg == "--build-info" || arg == "--active-folder" || arg == "--uninstall-integration" || arg == "--routing-apply" || arg == "--win-e-agent" || arg == "--win-e-agent-stop"
         || arg == "--background-stop" || arg == "--background-status" || arg == "--background-enable" || arg == "--background-disable" || arg == "--integration-refresh" || arg=="--integration-enable")
 }
 
@@ -257,6 +262,15 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     if args.first().is_some_and(|arg|arg=="--win-e-agent-stop") {
         if args.len()!=1 { bail!("--win-e-agent-stop 不能与其它参数混用"); }
         let _=crate::win_e_agent::stop()?;
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg|arg=="--active-folder") {
+        let profile=match &args[1..] {
+            []=>crate::storage::config_path(),
+            [option,dir] if option=="--profile-dir" && PathBuf::from(dir).is_absolute()=>PathBuf::from(dir).join("explorer-session.json"),
+            _=>bail!("Usage: ZSDesk --active-folder [--profile-dir DIRECTORY]"),
+        };
+        if let Some(path)=crate::window::active_folder(&profile){println!("{}",path.display());}
         return Ok(());
     }
     if args.first().is_some_and(|arg| arg == "--build-info") {
@@ -350,8 +364,9 @@ fn prepare_window_session(saved:Option<ExplorerSession>,requested:Option<ShellLo
         // a folder open/reveal supplies the active location. Independent
         // windows and non-restoring startup modes still start at that target.
         let fresh=independent||!has_saved||session.ui.startup_location!=zsdesk_core::model::explorer::StartupLocation::RestoreSession;
-        if fresh{session.secondary_pane=Default::default();}
-        activate(&mut session,location,fresh);
+        if independent {session.secondary_pane=Default::default();}
+        else if fresh {session.retain_locked_tabs();}
+        activate(&mut session,location,independent);
     }else{session.apply_startup_location();}
     session
 }
@@ -371,6 +386,23 @@ fn activate(session: &mut ExplorerSession, target: ShellLocation, fresh: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_reveal_and_live_packet_address_the_same_file() {
+        let profile=std::path::Path::new(r"C:\profiles\测试\explorer-session.json");
+        let folder=std::path::Path::new(r"D:\微信文件\2026-11");
+        let file=folder.join("图纸, 修订 1.pdf");
+        let args=crate::explorer_forwarder::launch_arguments(profile,folder,std::slice::from_ref(&file),false).unwrap();
+        let opts=parse(args).unwrap();
+        assert!(opts.select);
+        assert_eq!(opts.target.as_deref(),Some(file.as_os_str()));
+        let packet=crate::reveal::encode(folder,std::slice::from_ref(&file)).unwrap();
+        let (live_folder,live_names)=crate::reveal::decode(&packet).unwrap();
+        assert_eq!(live_folder.join(&live_names[0]),file);
+        let plain=parse(crate::explorer_forwarder::launch_arguments(profile,folder,&[],false).unwrap()).unwrap();
+        assert!(!plain.select);
+        assert_eq!(plain.target.as_deref(),Some(folder.as_os_str()));
+        assert!(crate::explorer_forwarder::launch_arguments(profile,folder,&[PathBuf::from(r"D:\other\wrong.pdf")],false).is_err());
+    }
     #[test]fn typed_window_location_preserves_namespace_identity(){
         let location=ShellLocation::Shell{parsing_name:String::new(),title:"设备存储 中文".into(),pidl:Some(vec![4,0,7,9,0,0])};
         let args=new_window_arguments(std::path::Path::new(r"E:\配置 空格"),&location).unwrap();
@@ -463,6 +495,12 @@ mod tests {
     }
     #[test]
     fn selection_requires_target_and_keeps_unicode_names() {
+        let path = r"C:\微信文件\接收, 甲.pdf";
+        for args in [vec![format!("/select,{path}")], vec!["/SELECT,".into(),path.into()]] {
+            let options = parse(args.into_iter().map(OsString::from)).unwrap();
+            assert!(options.select);
+            assert_eq!(options.target.as_deref(),Some(std::ffi::OsStr::new(path)));
+        }
         assert!(parse([OsString::from("--select")]).is_err());
         let opts = parse(["--select", "--classic-menu", r"C:\工作 文件\图纸.pdf"].map(OsString::from)).unwrap();
         assert!(opts.select && opts.classic);

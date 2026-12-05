@@ -3,6 +3,7 @@
 use std::{collections::{HashSet,HashMap},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread::{self,JoinHandle},time::{Duration,Instant}};
 use anyhow::{Context,Result,ensure};
 use windows::{core::{w,BOOL,Interface,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::{Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_MULTITHREADED},Variant::VARIANT},UI::{Accessibility::*,Controls::*,Input::KeyboardAndMouse::IsWindowEnabled,WindowsAndMessaging::*}}};
+use zsdesk_core::model::explorer::ShellLocation;
 use crate::window::picker::{Event,FileType,NativeReply,Options,Outcome,SelectionKind};
 pub(crate) mod guard;
 static DIALOG_BUSY:AtomicBool=AtomicBool::new(false);
@@ -10,11 +11,27 @@ pub(crate) fn has_active_dialog()->bool{DIALOG_BUSY.load(Ordering::Acquire)}
 mod watcher;
 mod capabilities;
 #[cfg(test)]#[path="file_dialog_takeover/native_tests.rs"]mod native_tests;
+fn trace(message:impl AsRef<str>){
+    if let Some(path)=std::env::var_os("ZSDESK_DIALOG_TRACE"){
+        use std::io::Write;
+        if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(file,"{:?} {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()%100000,message.as_ref());}
+    }
+}
 fn wide(value:&str)->Vec<u16>{value.encode_utf16().chain(Some(0)).collect()}
 fn class(window:HWND)->String{let mut value=[0u16;128];let n=unsafe{GetClassNameW(window,&mut value)}.max(0)as usize;String::from_utf16_lossy(&value[..n])}
 fn send(window:HWND,message:u32,wp:usize,lp:isize)->Option<usize>{let mut result=0;(unsafe{SendMessageTimeoutW(window,message,WPARAM(wp),LPARAM(lp),SMTO_ABORTIFHUNG|SMTO_BLOCK,250,Some(&mut result))}.0!=0).then_some(result)}
 fn text(window:HWND)->Option<String>{let mut value=vec![0u16;32768];let n=send(window,WM_GETTEXT,value.len(),value.as_mut_ptr()as isize)?;Some(String::from_utf16_lossy(&value[..n.min(value.len()-1)]))}
-#[derive(Default)]struct Parts{name:HWND,types:HWND,address:HWND,shell:HWND,native:bool,folder_label:bool}
+#[derive(Default)]struct Parts{name:HWND,types:HWND,address:HWND,shell:bool,native:bool,folder_label:bool}
+
+fn dialog_automation() -> windows::core::Result<IUIAutomation> {
+    let automation: IUIAutomation2 =
+        unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }?;
+    unsafe {
+        automation.SetConnectionTimeout(500)?;
+        automation.SetTransactionTimeout(500)?;
+    }
+    automation.cast()
+}
 // Child visibility is meaningful before the top-level dialog is first shown.
 // Do not mistake a hidden file-type control for a folder picker (or vice versa).
 fn control_visible(mut window:HWND)->bool{
@@ -50,9 +67,9 @@ fn parts(dialog:HWND)->Parts{
             if value.name.0.is_null()||class(value.name)!="Edit"||control_visible(window){value.name=window;}
         }else if id==1148&&value.name.0.is_null()&&kind=="ComboBox"{value.name=window;}
         if id==1136&&kind=="ComboBox"{value.types=window;}if id==1001&&kind=="ToolbarWindow32"{value.address=window;}
-        if kind=="Static"&&control_visible(window)&&text(window).is_some_and(|value|directory_label(&value)){value.folder_label=true;}
+        if id==1090&&kind=="Static"&&control_visible(window)&&text(window).is_some_and(|value|directory_label(&value)){value.folder_label=true;}
         if kind=="DUIViewWndClassName"{value.native=true;}
-        if kind=="SHELLDLL_DefView"&&control_visible(window){value.shell=window;}true.into()}
+        if kind=="SHELLDLL_DefView"{value.shell=true;}true.into()}
     let mut value=Parts::default();let _=unsafe{EnumChildWindows(Some(dialog),Some(visit),LPARAM(&mut value as*mut _ as isize))};value
 }
 fn open_label(value:&str)->bool{let value=control_label(value);
@@ -61,10 +78,7 @@ fn open_label(value:&str)->bool{let value=control_label(value);
 fn qq_upload_signature(native:bool,title:Option<&str>,accept:&str)->bool{
     native&&control_label(accept)=="确认"&&title.is_some_and(|title|control_label(title)=="请选择")
 }
-fn qq_upload_kind(native:bool,title:Option<&str>,accept:&str,visible_types:bool)->Option<SelectionKind>{
-    (visible_types&&qq_upload_signature(native,title,accept)).then_some(SelectionKind::Files)
-}
-fn selection_kind(accept:&str,visible_types:bool,folder_field:bool)->Option<SelectionKind>{
+fn selection_kind(accept:&str,file_controls:bool,folder_field:bool)->Option<SelectionKind>{
     let accept=control_label(accept);
     if accept.is_empty()||accept.starts_with("保存")||accept.starts_with("另存")||accept.starts_with("save")
         ||matches!(accept.as_str(),"取消"|"cancel"|"替换"|"replace"){return None;}
@@ -74,8 +88,8 @@ fn selection_kind(accept:&str,visible_types:bool,folder_field:bool)->Option<Sele
     // The associated folder field is the explicit directory contract. The
     // caller may independently name its acceptance button Upload, Open or OK.
     // Conflicting directory/file evidence must leave the native dialog intact.
-    if folder||folder_field{return (!visible_types).then_some(SelectionKind::Folders);}
-    if visible_types&&(open_label(&accept)||upload){return Some(SelectionKind::Files);}
+    if folder||folder_field{return (!file_controls).then_some(SelectionKind::Folders);}
+    if file_controls&&(open_label(&accept)||upload){return Some(SelectionKind::Files);}
     None
 }
 fn folder_field_label(automation:&IUIAutomation,name:HWND)->bool{
@@ -83,65 +97,66 @@ fn folder_field_label(automation:&IUIAutomation,name:HWND)->bool{
     if unsafe{element.CurrentName()}.is_ok_and(|name|directory_label(&name.to_string())){return true;}
     unsafe{element.CurrentLabeledBy()}.and_then(|label|unsafe{label.CurrentName()}).is_ok_and(|name|directory_label(&name.to_string()))
 }
-fn accept_label(dialog:HWND)->Option<String>{
-    unsafe{GetDlgItem(Some(dialog),1)}.ok().and_then(text)
-}
-fn selection_kind_for(dialog:HWND,parts:&Parts,accept:&str,automation:Option<&IUIAutomation>)->Option<SelectionKind>{
-    let visible_types=control_visible(parts.types);
-    if let Some(kind)=qq_upload_kind(parts.native,text(dialog).as_deref(),accept,visible_types){return Some(kind);}
-    let folder_field=parts.folder_label||text(dialog).is_some_and(|title|folder_title(&title))
-        ||(!visible_types&&automation.is_some_and(|automation|folder_field_label(automation,parts.name)));
-    selection_kind(accept,visible_types,folder_field)
-}
 fn dialog_kind(dialog:HWND,parts:&Parts,automation:Option<&IUIAutomation>)->Option<SelectionKind>{
-    selection_kind_for(dialog,parts,&accept_label(dialog)?,automation)
+    let accept=unsafe{GetDlgItem(Some(dialog),1)}.ok().and_then(text)?;
+    if control_visible(parts.types)&&qq_upload_signature(parts.native,text(dialog).as_deref(),&accept){
+        return Some(SelectionKind::Files);
+    }
+    // IFileOpenDialog omits the type combo when the caller has no filters.
+    // Its filename combo still distinguishes it from the folder edit (1152).
+    let file_controls = control_visible(parts.types)
+        || (parts.native && control_visible(parts.name) && unsafe { GetDlgCtrlID(parts.name) } == 1148);
+    let folder_field=parts.folder_label||text(dialog).is_some_and(|title|folder_title(&title))
+        ||(!file_controls&&automation.is_some_and(|automation|folder_field_label(automation,parts.name)));
+    selection_kind(&accept,file_controls,folder_field)
 }
-fn address_value(value:&str)->&str{
-    // Strip the toolbar's localized prefix, not a drive letter or UNC path.
-    let value=value.trim();
-    if Path::new(value).is_absolute(){return value;}
-    value.split_once(": ").or_else(||value.split_once('：')).map_or_else(
-        ||if matches!(value,"地址:"|"Address:"){""}else{value},
-        |(_,value)|value).trim()
-}
-fn profile_display_name()->Option<String>{
-    use windows::Win32::{System::Com::CoTaskMemFree,UI::Shell::{IShellItem,SHGetKnownFolderItem,FOLDERID_UsersFiles,KF_FLAG_DEFAULT,SIGDN_NORMALDISPLAY}};
-    let item:IShellItem=unsafe{SHGetKnownFolderItem(&FOLDERID_UsersFiles,KF_FLAG_DEFAULT,None)}.ok()?;
-    let raw=unsafe{item.GetDisplayName(SIGDN_NORMALDISPLAY)}.ok()?;
+
+fn shell_item_name(item: &windows::Win32::UI::Shell::IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
+    let raw = unsafe { item.GetDisplayName(kind) }.ok()?;
     let result=unsafe{raw.to_string()}.ok();
-    unsafe{CoTaskMemFree(Some(raw.0.cast()));}
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast())); }
     result.filter(|name|!name.trim().is_empty())
 }
-fn initial_location(value:&str)->Option<zsdesk_core::model::explorer::ShellLocation>{
-    use zsdesk_core::model::explorer::ShellLocation;
-    let value=address_value(value);
+
+fn known_folder_item(id: &windows::core::GUID) -> Option<windows::Win32::UI::Shell::IShellItem> {
+    use windows::Win32::UI::Shell::{SHGetKnownFolderItem, KF_FLAG_DONT_VERIFY};
+    unsafe { SHGetKnownFolderItem(id, KF_FLAG_DONT_VERIFY, None) }.ok()
+}
+
+fn profile_display_name()->Option<String>{
+    use windows::Win32::UI::Shell::{FOLDERID_UsersFiles, SIGDN_NORMALDISPLAY};
+    shell_item_name(&known_folder_item(&FOLDERID_UsersFiles)?, SIGDN_NORMALDISPLAY)
+}
+
+fn known_folder_path(label: &str) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
+        SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR,
+    };
+    if profile_display_name().is_some_and(|name| name.eq_ignore_ascii_case(label)) {
+        return dirs::home_dir();
+    }
+    // The address toolbar uses localized captions for known folders. Resolve them
+    // through the Shell so a relocated Documents or Downloads keeps its real path.
+    [FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos]
+        .iter()
+        .filter_map(known_folder_item)
+        .find_map(|item| {
+            [SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR]
+                .into_iter()
+                .any(|kind| shell_item_name(&item, kind).is_some_and(|name| name.eq_ignore_ascii_case(label)))
+                .then(|| shell_item_name(&item, SIGDN_FILESYSPATH).map(PathBuf::from))
+                .flatten()
+        })
+}
+
+fn initial_location(value:&str)->Option<ShellLocation>{
+    let value=value.split_once(": ").or_else(||value.split_once('：')).map_or(value,|(_,value)|value).trim();
+    if value.is_empty(){return None;}
     if Path::new(value).is_absolute(){return Some(ShellLocation::Path(value.into()));}
     match value.to_lowercase().as_str(){"桌面"|"desktop"=>zsdesk_windows::desktop::user_desktop().map(ShellLocation::Path),"此电脑"|"this pc"=>Some(ShellLocation::ThisPc),
         "主文件夹"|"home"=>Some(ShellLocation::Shell{pidl:None,parsing_name:"shell:HomeFolder".into(),title:zsdesk_core::i18n::text("主文件夹").into()}),
-        _=>profile_display_name().filter(|name|name.eq_ignore_ascii_case(value)).and_then(|_|dirs::home_dir()).map(ShellLocation::Path)}
-}
-fn known_location(value:&str)->Option<zsdesk_core::model::explorer::ShellLocation>{
-    use windows::Win32::{System::Com::CoTaskMemFree,UI::Shell::*};
-    use zsdesk_core::model::explorer::ShellLocation;
-    let value=address_value(value);
-    if value.is_empty(){return None;}
-    let folded=value.to_lowercase();
-    for folder in [&FOLDERID_Profile,&FOLDERID_Downloads,&FOLDERID_Pictures,&FOLDERID_Documents,&FOLDERID_Music,&FOLDERID_Videos]{
-        let Ok(item)=(unsafe{SHGetKnownFolderItem::<IShellItem>(folder,KF_FLAG_DONT_VERIFY,None)})else{continue;};
-        let name=|kind|{
-            let raw=unsafe{item.GetDisplayName(kind)}.ok()?;
-            let result=unsafe{raw.to_string()}.ok();
-            unsafe{CoTaskMemFree(Some(raw.0.cast()));}
-            result
-        };
-        if name(SIGDN_NORMALDISPLAY).is_some_and(|display|display.to_lowercase()==folded){
-            if let Some(path)=name(SIGDN_FILESYSPATH){return Some(ShellLocation::Path(path.into()));}
-        }
-    }
-    None
-}
-fn dialog_location(address:&str)->Option<zsdesk_core::model::explorer::ShellLocation>{
-    initial_location(address).or_else(||known_location(address))
+        _=>known_folder_path(value).map(ShellLocation::Path)}
 }
 fn pattern(label:&str)->String{
     let value=label.replace('（',"(").replace('）',")");
@@ -155,40 +170,53 @@ fn types(window:HWND)->(Vec<FileType>,usize){
     if result.is_empty(){result.push(FileType{label:"所有文件 (*.*)".into(),pattern:"*".into()});}
     let index=send(window,CB_GETCURSEL,0,0).unwrap_or(0).min(result.len()-1);(result,index)
 }
-fn multiple(automation:&IUIAutomation,shell:HWND)->Option<bool>{
-    // Other lists in the dialog (such as navigation) do not define file selection.
-    if shell.0.is_null(){return None;}
-    let root=unsafe{automation.ElementFromHandle(shell)}.ok()?;
-    fn selection_mode(item:&IUIAutomationElement)->Option<bool>{
-        let selection=unsafe{item.GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)}.ok()?;
-        unsafe{selection.CurrentCanSelectMultiple()}.ok().map(|value|value.as_bool())
-    }
-    if let Some(mode)=selection_mode(&root){return Some(mode);}
+fn multiple(automation:&IUIAutomation,dialog:HWND)->Option<bool>{
+    let root=unsafe{automation.ElementFromHandle(dialog)}.ok()?;
     let list=unsafe{automation.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_ListControlTypeId.0))}.ok()?;
     let grid=unsafe{automation.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_DataGridControlTypeId.0))}.ok()?;
     let condition=unsafe{automation.CreateOrCondition(&list,&grid)}.ok()?;
     let lists=unsafe{root.FindAll(TreeScope_Descendants,&condition)}.ok()?;
     for index in 0..unsafe{lists.Length()}.ok()?.min(32){let item=unsafe{lists.GetElement(index)}.ok()?;
-        if let Some(mode)=selection_mode(&item){return Some(mode);}}
+        if let Ok(selection)=unsafe{item.GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)}{return unsafe{selection.CurrentCanSelectMultiple()}.ok().map(|value|value.as_bool());}}
     None
 }
 #[derive(Clone,PartialEq)]
-struct Contract{kind:SelectionKind,name:isize,types:isize,shell:isize,accept:String,address:String}
-fn read_contract(dialog:HWND,part:&Parts,automation:Option<&IUIAutomation>)->Result<Contract,&'static str>{
-    if part.shell.0.is_null()||part.name.0.is_null(){return Err("waiting-for-controls");}
-    let accept=accept_label(dialog).ok_or("waiting-for-confirmation-control")?;
-    let kind=selection_kind_for(dialog,part,&accept,automation).ok_or("waiting-for-selection-kind")?;
-    let address=text(part.address).filter(|value|!address_value(value).is_empty()).ok_or("waiting-for-initial-location")?;
-    Ok(Contract{kind,name:part.name.0 as isize,types:if kind.folders(){0}else{part.types.0 as isize},
-        shell:part.shell.0 as isize,accept,address})
+struct Contract{kind:SelectionKind,name:isize,types:isize,multiple:bool,accept:String,initial:ShellLocation}
+#[derive(Default)]
+struct StableContract {
+    observed:Option<(Contract,Instant)>,
+    last_probe:Option<Instant>,
+    location: Option<(String, Option<ShellLocation>)>,
+    first_probe:Option<Instant>,
+    unrecognized_since:Option<Instant>,
 }
-#[derive(Default)]struct StableContract(Option<(Contract,Instant)>);
+/// A caller's first dialog often loads UI Automation while the shell view is
+/// already present. An unreadable action tree is transient during that time;
+/// preserving the native dialog on the first failed read made the first open
+/// in every process fall back, so users had to open the dialog twice.
+const INSPECTION_GRACE:Duration=Duration::from_millis(2500);
+/// A masked dialog whose loaded controls never match a supported contract is
+/// released promptly instead of staying invisible until the watcher expires.
+const UNRECOGNIZED_RELEASE:Duration=Duration::from_millis(1500);
+fn inspection_retry(reason:capabilities::Preservation,first_probe:Instant,now:Instant)->bool{
+    reason==capabilities::Preservation::InspectionUnavailable&&now.saturating_duration_since(first_probe)<INSPECTION_GRACE
+}
 impl StableContract{
-    fn observe(&mut self,value:Contract,now:Instant)->bool{
-        if self.0.as_ref().is_none_or(|(previous,_)|previous!=&value){self.0=Some((value,now));return false;}
-        self.0.as_ref().is_some_and(|(_,since)|now.saturating_duration_since(*since)>=Duration::from_millis(150))
+    fn initial_location(&mut self, address: HWND) -> Option<ShellLocation> {
+        let breadcrumb = text(address)?;
+        if let Some((previous, location)) = &self.location {
+            if previous == &breadcrumb { return location.clone(); }
+        }
+        let location = initial_location(&breadcrumb);
+        self.location = Some((breadcrumb, location.clone()));
+        location
     }
-    fn reset(&mut self){self.0=None;}
+
+    fn observe(&mut self,value:Contract,now:Instant)->bool{
+        if self.observed.as_ref().is_none_or(|(previous,_)|previous!=&value){self.observed=Some((value,now));return false;}
+        self.observed.as_ref().is_some_and(|(_,since)|now.saturating_duration_since(*since)>=Duration::from_millis(150))
+    }
+    fn reset(&mut self){self.observed=None;}
 }
 struct Session{source:guard::Identity,name:HWND,types:HWND,kind:SelectionKind,multiple:bool,accept:String,token:u64,picker:Option<isize>,guard:Option<guard::Guard>,early:Option<watcher::Claim>,worker:Option<JoinHandle<()>>,fallback:bool}
 struct PendingReturn{outcome:Outcome,started:Instant,reported_wait:bool,folder_navigation:Option<PathBuf>}
@@ -231,7 +259,7 @@ impl Session{
                 crate::window::picker::validate_paths(&paths,self.multiple,self.kind).map_err(anyhow::Error::msg)?;
                 let actual=parts(self.source.hwnd());let accept=unsafe{GetDlgItem(Some(self.source.hwnd()),1)}.ok().and_then(text);
                 ensure!(actual.name==self.name&&accept.as_deref()==Some(self.accept.as_str()),"文件选择窗口已改变");
-                let automation:IUIAutomation=unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}.context("无法确认原窗口的选择模式")?;
+                let automation=dialog_automation().context("无法确认原窗口的选择模式")?;
                 ensure!(dialog_kind(self.source.hwnd(),&actual,Some(&automation))==Some(self.kind),"原窗口的文件或文件夹选择模式已改变");
                 if !self.types.0.is_null()&&self.types==actual.types{
                     send(self.types,CB_SETCURSEL,filter,0).context("文件类型切换失败")?;
@@ -241,7 +269,7 @@ impl Session{
                     send(owner,WM_COMMAND,1136|((CBN_CLOSEUP as usize)<<16),self.types.0 as isize).context("文件类型收尾失败")?;
                     #[cfg(test)]eprintln!("filter owner={} control_id={} selected={:?}",class(owner),unsafe{GetDlgCtrlID(self.types)},send(self.types,CB_GETCURSEL,0,0));
                 }
-                let current_folder=self.kind.folders()&&paths.len()==1&&same_folder(text(actual.address).and_then(|value|dialog_location(&value)),&paths[0]);
+                let current_folder=self.kind.folders()&&paths.len()==1&&same_folder(text(actual.address).and_then(|value|initial_location(&value)),&paths[0]);
                 let value=if current_folder{String::new()}else{paths.iter().map(|path|format!("\"{}\"",path.to_string_lossy())).collect::<Vec<_>>().join(" ")};let value=wide(&value);
                 ensure!(send(self.name,WM_SETTEXT,0,value.as_ptr()as isize).is_some_and(|result|result!=0),"文件选择结果未能返回");
                 // Only the caller's Open command can validate and accept paths.
@@ -265,80 +293,69 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     use windows::Win32::{Foundation::{CloseHandle,GetLastError,ERROR_ALREADY_EXISTS},System::Threading::CreateMutexW};
     let mutex=unsafe{CreateMutexW(None,false,w!("Local\\ZSDesk.CommonFilePicker"))}?;let existing=unsafe{GetLastError()}==ERROR_ALREADY_EXISTS;
     struct Owned(windows::Win32::Foundation::HANDLE);impl Drop for Owned{fn drop(&mut self){let _=unsafe{CloseHandle(self.0)};}}let _owned=Owned(mutex);if existing{return Ok(());}
-    run_with_watcher(profile,stop,watcher::Connection::spawn)
-}
-fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut()->Result<watcher::Connection>)->Result<()>{
     unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
     struct ActiveDialogs;impl Drop for ActiveDialogs{fn drop(&mut self){DIALOG_BUSY.store(false,std::sync::atomic::Ordering::Release);}}let _busy=ActiveDialogs;
     let mut automation:Option<IUIAutomation>=None;
     let(tx,rx)=mpsc::channel();let mut sessions=Vec::<Session>::new();let mut preparing=Vec::<watcher::Claim>::new();let mut contracts=HashMap::<u64,StableContract>::new();
     let mut watcher:Option<watcher::Connection>=None;let mut enabled=false;let mut returning=HashMap::<u64,PendingReturn>::new();
-    let mut profile_session=None;
     let mut refresh=Instant::now()-Duration::from_secs(3);let mut last_error=None::<String>;let mut previous=String::new();let mut completed=0u64;
     let mut last_kind=None::<&'static str>;let mut last_confirmation=None::<&'static str>;
     let mut preserved_native=0u64;let mut last_preservation=None::<&'static str>;
-    // Stages contain no caller titles, file names, or paths.
-    let mut last_handoff=None::<(u64,&'static str,u64)>;
-    let record=|last:&mut Option<(u64,&'static str,u64)>,claim:&watcher::Claim,stage|{
-        if !last.is_some_and(|(token,previous,_)|token==claim.token()&&previous==stage){
-            *last=Some((claim.token(),stage,claim.age_ms()));
-        }
-    };
     while !stop.load(Ordering::Acquire){
         if refresh.elapsed()>=Duration::from_secs(1){
-            profile_session=crate::storage::load(profile).ok().filter(|session|session.ui.file_dialog_takeover);
-            enabled=profile_session.is_some();refresh=Instant::now();
+            enabled=crate::storage::load(profile).is_ok_and(|session|session.ui.file_dialog_takeover);refresh=Instant::now();
             if watcher.as_mut().is_some_and(watcher::Connection::exited){watcher.take();preparing.clear();}
-            if enabled&&watcher.is_none(){match spawn_watcher(){Ok(value)=>watcher=Some(value),Err(error)=>last_error=Some(error.to_string())}}
+            if enabled&&watcher.is_none(){match watcher::Connection::spawn(){Ok(value)=>watcher=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if let Some(watcher)=&watcher{let _=watcher.enable(enabled);let _=watcher.heartbeat();}
-            if enabled&&automation.is_none(){match unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}{Ok(value)=>automation=Some(value),Err(error)=>last_error=Some(error.to_string())}}
+            if enabled&&automation.is_none(){match dialog_automation(){Ok(value)=>automation=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if !enabled{automation=None;preparing.clear();contracts.clear();}
         }
         for event in rx.try_iter(){match event{
-            Event::Ready{token,window,use_native,show}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
+            Event::Ready{token,window}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
+                trace(format!("TRACE ready token={token}"));
                 session.picker=Some(window);
-                if enabled&&!session.fallback&&session.early.as_ref().is_some_and(watcher::Claim::preparing){
-                    let dialog=session.source.hwnd();
-                    let part=parts(dialog);
-                    let kind=dialog_kind(dialog,&part,automation.as_ref());
-                    match capabilities::inspect(dialog,&part,kind,automation.as_ref()){
-                        Err(reason)=>{
-                            record(&mut last_handoff,session.early.as_ref().unwrap(),reason.key());
-                            session.close_picker();preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;
-                        }
-                        // If the alternative appeared late, don't show a
-                        // picker that can't get back to it.
-                        Ok(true) if !use_native=>{
-                            record(&mut last_handoff,session.early.as_ref().unwrap(),"late-native-alternative");
-                            session.close_picker();continue;
-                        }
-                        Ok(_)=>{},
+                if enabled&&session.source.matches()&&session.early.as_ref().is_none_or(watcher::Claim::active){
+                    let dialog = session.source.hwnd();
+                    let part = parts(dialog);
+                    if part.name != session.name || dialog_kind(dialog, &part, automation.as_ref()) != Some(session.kind) {
+                        session.close_picker();
+                        continue;
                     }
-                    if kind==Some(session.kind)&&part.name==session.name&&(session.kind.folders()||part.types==session.types)
-                        &&accept_label(dialog).as_deref()==Some(session.accept.as_str())
-                        &&session.early.as_ref().is_some_and(|claim|claim.bind(window).is_ok())
-                        &&show.send(()).is_ok(){record(&mut last_handoff,session.early.as_ref().unwrap(),"show-authorized");continue;}
-                }
-                if let Some(claim)=&session.early{record(&mut last_handoff,claim,"show-not-authorized");}
-                session.close_picker();
+                    match capabilities::inspect(dialog,&part,session.kind,automation.as_ref()){
+                        // The contract was fully inspected before the picker
+                        // started. A momentarily unreadable tree is not a new
+                        // caller contract; only definite extra actions are.
+                        Err(capabilities::Preservation::InspectionUnavailable)=>{trace(format!("TRACE ready-inspection-unavailable token={token}"));}
+                        Err(reason)=>{session.close_picker();preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;}
+                        Ok(true)=>{if !crate::window::picker::native_reply(window,token,NativeReply::MobileUpload){session.close_picker();continue;}}
+                        Ok(false)=>{}
+                    }
+                    let before=unsafe{GetForegroundWindow()};
+                    let mut previous_pid=0;
+                    unsafe{GetWindowThreadProcessId(before,Some(&mut previous_pid));}
+                    let result=if let Some(early)=&session.early{early.bind(window)}else{guard::Guard::hide(session.source.clone(),window,token).map(|guard|session.guard=Some(guard))};
+                    if let Err(error)=result{last_error=Some(error.to_string());session.close_picker();}
+                    else {
+                        let foreground=unsafe {GetForegroundWindow()};
+                        let mut pid=0;
+                        unsafe {GetWindowThreadProcessId(foreground,Some(&mut pid));}
+                        let shell=unsafe{GetShellWindow()};
+                        let released_to_desktop=previous_pid==session.source.pid && (!shell.is_invalid() && foreground==shell);
+                        if pid==session.source.pid || released_to_desktop || foreground.0.is_null() {
+                            let _=unsafe {SetForegroundWindow(HWND(window as *mut _))};
+                        }
+                    }
+                }else{session.close_picker();}
             },
-            Event::UseNative{token}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
-                if !session.fallback&&!returning.contains_key(&token)&&session.early.as_ref().is_some_and(watcher::Claim::active){
-                    record(&mut last_handoff,session.early.as_ref().unwrap(),"native-requested");
-                    session.close_picker();
-                    // Only a deliberate switch activates the caller. Other
-                    // recovery paths must never steal foreground focus.
-                    if session.source.matches(){let _=unsafe{SetForegroundWindow(session.source.hwnd())};}
-                    last_kind=Some("native");last_error=None;
+            Event::UseOriginal{token}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
+                if !returning.contains_key(&token) && !session.fallback{
+                    session.close_picker();last_kind=Some("native");last_preservation=Some("user-requested-native");
                 }
             },
             Event::Submit{token,outcome}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
-                if session.fallback||!session.source.matches()||session.early.as_ref().is_some_and(|claim|!claim.active()){continue;}
+                if session.fallback||!session.source.matches(){continue;}
                 if returning.contains_key(&token)&&!matches!(outcome,Outcome::Cancelled){continue;}
-                let folder_navigation=if session.kind.folders()&&matches!(outcome,Outcome::Selected{..}){
-                    let native=parts(session.source.hwnd());
-                    folder_navigation_pending(session.kind,&outcome,text(native.address).and_then(|value|dialog_location(&value)))
-                }else{None};
+                let native=parts(session.source.hwnd());let folder_navigation=folder_navigation_pending(session.kind,&outcome,text(native.address).and_then(|value|initial_location(&value)));
                 match session.finish(outcome.clone()){
                     Ok(())=>{last_confirmation=Some("pending");returning.insert(token,PendingReturn{outcome,started:Instant::now(),reported_wait:false,folder_navigation});},
                     Err(error)=>{last_confirmation=Some("rejected");last_error=Some(format!("选择结果回传失败：{error:#}"));if let Some(window)=session.picker{let reply=if returning.contains_key(&token){NativeReply::Waiting}else{NativeReply::Rejected};let _=crate::window::picker::native_reply(window,token,reply);}},
@@ -362,7 +379,7 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
                 }
                 if pending.started.elapsed()>=Duration::from_millis(150)&&unsafe{IsWindowEnabled(session.source.hwnd())}.as_bool(){
                     if let Some(target)=pending.folder_navigation.as_ref(){
-                        let native=parts(session.source.hwnd());let location=text(native.address).and_then(|value|dialog_location(&value));
+                        let native=parts(session.source.hwnd());let location=text(native.address).and_then(|value|initial_location(&value));
                         if native.name==session.name&&text(native.name).is_some_and(|name|folder_navigation_ready(target,location,&name)){
                             // Some folder pickers consume a typed absolute path
                             // as navigation first. Confirm the current folder
@@ -385,75 +402,85 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
                     last_error=Some("原程序未响应取消，已恢复原选择窗口".into());session.close_picker();
                 }
             }
-            let startup_failure=session.early.as_ref().filter(|claim|!session.fallback&&!claim.active()&&session.source.matches()
-                &&last_handoff.is_some_and(|(id,stage,_)|id==token&&stage=="starting-picker"));
-            if let Some(claim)=startup_failure{record(&mut last_handoff,claim,"picker-startup-timeout");}
             session.poll(enabled);if session.fallback{returning.remove(&token);}index+=1;
         }
         if let Some(watcher)=&watcher{preparing.extend(watcher.claims());}
-        preparing.retain(|claim|{
-            if claim.preparing(){return true;}
-            if let Some((token,stage,ms))=last_handoff.as_mut(){
-                if *token==claim.token(){*ms=claim.age_ms();last_error=Some(format!("原文件选择窗口已恢复：{stage}"));}
-            }
-            false
-        });
+        preparing.retain(watcher::Claim::active);
         contracts.retain(|token,_|preparing.iter().any(|claim|claim.token()==*token));
-        if let Some(profile_session)=profile_session.as_ref(){
+        if enabled&&sessions.len()<4{
             let mut index=0;
             while index<preparing.len()&&sessions.len()<4{
-                let source=preparing[index].source();let dialog=source.hwnd();let part=parts(dialog);let token=preparing[index].token();
-                let observed=contracts.entry(token).or_default();
-                let contract=match read_contract(dialog,&part,automation.as_ref()){
-                    Ok(contract)=>contract,
-                    Err(stage)=>{record(&mut last_handoff,&preparing[index],stage);observed.reset();index+=1;continue;}
+                let source=preparing[index].source();let dialog=source.hwnd();let token=preparing[index].token();
+                let entry=contracts.entry(token).or_default();
+                if entry.last_probe.is_some_and(|at|at.elapsed()<Duration::from_millis(35)){index+=1;continue;}
+                let now=Instant::now();entry.last_probe=Some(now);let first_probe=*entry.first_probe.get_or_insert(now);
+                let part=parts(dialog);
+                let Some(kind)=(part.shell&&control_visible(part.name))
+                    .then(||dialog_kind(dialog,&part,automation.as_ref())).flatten()
+                else {
+                    entry.reset();
+                    if part.shell && control_visible(part.name) {
+                        let since = *entry.unrecognized_since.get_or_insert(now);
+                        if since.elapsed() >= UNRECOGNIZED_RELEASE {
+                            trace(format!("TRACE unrecognized-dialog token={token}"));
+                            contracts.remove(&token);
+                            drop(preparing.remove(index));
+                            preserved_native += 1;
+                            last_preservation = Some("unrecognized-dialog");
+                            last_kind = Some("native");
+                            last_confirmation = None;
+                            continue;
+                        }
+                    } else {
+                        entry.unrecognized_since = None;
+                    }
+                    index += 1;
+                    continue;
                 };
-                // Do not scan the accessibility tree while the caller is still
-                // switching between its initial file and folder controls.
-                if !observed.observe(contract.clone(),Instant::now()){record(&mut last_handoff,&preparing[index],"stabilizing-contract");index+=1;continue;}
-                let Some(multiple)=automation.as_ref().and_then(|uia|multiple(uia,part.shell))else{record(&mut last_handoff,&preparing[index],"waiting-for-multi-select-mode");index+=1;continue;};
-                record(&mut last_handoff,&preparing[index],"inspecting-actions");
-                let use_native=match capabilities::inspect(dialog,&part,Some(contract.kind),automation.as_ref()){
-                    Ok(use_native)=>use_native,
-                    Err(reason)=>{
-                        record(&mut last_handoff,&preparing[index],reason.key());
+                entry.unrecognized_since = None;
+                if let Some(initial) = entry.initial_location(part.address) {
+                    let Some(multiple) = automation.as_ref().and_then(|automation|multiple(automation,dialog)) else {
+                        entry.reset();index+=1;continue;
+                    };
+                    let accept=unsafe{GetDlgItem(Some(dialog),1)}.ok().and_then(text).unwrap_or_default();
+                    let file_types = if !kind.folders() && control_visible(part.types) { part.types } else { HWND::default() };
+                    let contract=Contract{kind,name:part.name.0 as isize,types:file_types.0 as isize,multiple,accept:accept.clone(),initial:initial.clone()};
+                    // Initialization may briefly expose the default file-mode
+                    // controls before applying FOS_PICKFOLDERS. Keep the native
+                    // window masked while its complete contract settles.
+                    if !entry.observe(contract,Instant::now()){index+=1;continue;}
+                    // The confirmation buttons can join the automation tree after the
+                    // filename edit and Shell view. Inspect the settled controls.
+                    if let Err(reason)=capabilities::inspect(dialog,&part,kind,automation.as_ref()){
+                        if inspection_retry(reason,first_probe,Instant::now()) {
+                            trace(format!("TRACE inspect-retry token={token}"));
+                            index+=1;continue;
+                        }
                         contracts.remove(&token);drop(preparing.remove(index));
                         preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;
                     }
-                };
-                let current=parts(dialog);
-                if read_contract(dialog,&current,automation.as_ref()).as_ref().ok()!=Some(&contract){
-                    observed.reset();index+=1;continue;
-                }
-                let location=dialog_location(&contract.address);
-                if location.is_none()&&contract.kind.folders(){
-                    record(&mut last_handoff,&preparing[index],"unsupported-folder-location");
-                    drop(preparing.remove(index));contracts.remove(&token);continue;
-                }
-                // Absolute file results don't depend on the caller's current
-                // folder. Don't copy relative input into a different location.
-                let matched_location=location.is_some();
-                let initial=location.unwrap_or(zsdesk_core::model::explorer::ShellLocation::ThisPc);
-                let Contract{kind,accept,..}=contract;
-                contracts.remove(&token);let early=preparing.remove(index);
-                let (types,filter)=if kind.folders(){(Vec::new(),0)}else{types(part.types)};
-                let initial_name=if kind.folders()||!matched_location{String::new()}else{text(part.name).filter(|name|!name.contains(['*','?'])).unwrap_or_default()};
-                record(&mut last_handoff,&early,"starting-picker");
-                if !early.preparing(){record(&mut last_handoff,&early,"preparation-timeout");continue;}
-                let options=Options{token,title:kind.title().into(),initial,multiple,kind,initial_name,types,filter,use_native,events:tx.clone()};
-                let config=profile.to_path_buf();let report=tx.clone();
-                let profile_session=profile_session.clone();let time_to_show=early.show_check();
-                let worker=thread::Builder::new().name("zsdesk-picker-window".into()).spawn(move||{
-                    let result=std::panic::catch_unwind(||crate::window::picker::run(profile_session,config,options,time_to_show))
-                        .map_err(|_|"文件选择窗口异常退出".to_owned()).and_then(|result|result.map_err(|error|format!("{error:#}")));
-                    let _=report.send(Event::Finished{token,result});
-                })?;
-                last_kind=Some(if kind.folders(){"folder"}else{"file"});last_confirmation=None;
-                sessions.push(Session{source,name:part.name,types:if kind.folders(){HWND::default()}else{part.types},kind,multiple,accept,token,picker:None,guard:None,early:Some(early),worker:Some(worker),fallback:false});
+                    if !preparing[index].active(){index+=1;continue;}
+                    trace(format!("TRACE start-picker token={token}"));
+                    contracts.remove(&token);let early=preparing.remove(index);let(types,filter)=types(file_types);
+                    let initial_name=if kind.folders(){String::new()}else{text(part.name).filter(|name|!name.contains(['*','?'])).unwrap_or_default()};
+                    let owner=unsafe {GetWindow(dialog,GW_OWNER)}.ok().and_then(|window|{
+                        let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
+                        (pid==source.pid).then_some((window.0 as isize,pid))
+                    });
+                    let options=Options{owner,token,title:kind.title().into(),initial,multiple,kind,initial_name,types,filter,events:tx.clone()};
+                    let config=profile.to_path_buf();let report=tx.clone();
+                    let worker=thread::Builder::new().name("zsdesk-picker-window".into()).spawn(move||{
+                        let result=std::panic::catch_unwind(||crate::storage::load(&config).and_then(|session|crate::window::picker::run(session,config,options)))
+                            .map_err(|_|"文件选择窗口异常退出".to_owned()).and_then(|result|result.map_err(|error|format!("{error:#}")));
+                        let _=report.send(Event::Finished{token,result});
+                    })?;
+                    last_kind=Some(if kind.folders(){"folder"}else{"file"});last_confirmation=None;
+                    sessions.push(Session{source,name:part.name,types:file_types,kind,multiple,accept,token,picker:None,guard:None,early:Some(early),worker:Some(worker),fallback:false});
+                }else{trace(format!("TRACE no-initial-location token={token}"));entry.reset();index+=1;}
             }
         }
         DIALOG_BUSY.store(!sessions.is_empty()||!returning.is_empty()||!preparing.is_empty(),std::sync::atomic::Ordering::Release);
-        let status=serde_json::json!({"pid":std::process::id(),"enabled":enabled,"active_pickers":sessions.len(),"awaiting_caller":returning.len(),"last_kind":last_kind,"last_confirmation":last_confirmation,"completed":completed,"last_error":last_error,"early_masking":watcher.is_some(),"preserved_native":preserved_native,"last_preservation":last_preservation,"last_handoff":last_handoff.map(|(_,stage,ms)|serde_json::json!({"stage":stage,"elapsed_ms":ms}))}).to_string();
+        let status=serde_json::json!({"pid":std::process::id(),"enabled":enabled,"active_pickers":sessions.len(),"awaiting_caller":returning.len(),"last_kind":last_kind,"last_confirmation":last_confirmation,"completed":completed,"last_error":last_error,"early_masking":watcher.is_some(),"preserved_native":preserved_native,"last_preservation":last_preservation}).to_string();
         if status!=previous{let _=crate::quick_search::control::atomic_write(&profile.with_file_name("file-dialog-takeover-status.json"),status.as_bytes());previous=status;}
         thread::sleep(Duration::from_millis(10));
     }
@@ -468,6 +495,27 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
         let _apartment=Apartment;
         let label=profile_display_name().context("current user shell folder")?;
         assert_eq!(initial_location(&format!("地址: {label}")),dirs::home_dir().map(zsdesk_core::model::explorer::ShellLocation::Path));
+        Ok(())
+    }
+    #[test]
+    fn known_folder_breadcrumbs_resolve_to_their_shell_paths() -> Result<()> {
+        use windows::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_Downloads, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR};
+        use zsdesk_core::model::explorer::ShellLocation;
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        struct Apartment;
+        impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+        let _apartment = Apartment;
+        let mut checked = false;
+        for id in [FOLDERID_Documents, FOLDERID_Downloads] {
+            let Some(item) = known_folder_item(&id) else { continue; };
+            let expected = shell_item_name(&item, SIGDN_FILESYSPATH).context("known folder path")?;
+            for kind in [SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR] {
+                let label = shell_item_name(&item, kind).context("known folder breadcrumb")?;
+                assert_eq!(initial_location(&format!("地址: {label}")), Some(ShellLocation::Path(PathBuf::from(&expected))));
+                checked = true;
+            }
+        }
+        assert!(checked, "expected at least one configured Windows known folder");
         Ok(())
     }
     #[test]fn folder_followup_requires_confirmed_navigation_and_consumed_input(){
@@ -492,10 +540,10 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
     }
     #[test]fn folder_mode_must_settle_after_transient_file_controls(){
         let start=Instant::now();let mut observed=StableContract::default();
-        let file=Contract{kind:SelectionKind::Files,name:1,types:2,shell:3,accept:"上传".into(),address:"此电脑".into()};
+        let file=Contract{kind:SelectionKind::Files,name:1,types:2,multiple:true,accept:"上传".into(),initial:zsdesk_core::model::explorer::ShellLocation::ThisPc};
         assert!(!observed.observe(file.clone(),start));
         assert!(!observed.observe(file.clone(),start+Duration::from_millis(100)));
-        let folder=Contract{kind:SelectionKind::Folders,types:0,..file};
+        let folder=Contract{kind:SelectionKind::Folders,types:0,multiple:false,..file};
         assert!(!observed.observe(folder.clone(),start+Duration::from_millis(120)));
         assert!(!observed.observe(folder.clone(),start+Duration::from_millis(269)));
         assert!(observed.observe(folder.clone(),start+Duration::from_millis(270)));
@@ -516,14 +564,20 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
         unsafe{let _=ShowWindow(types,SW_HIDE);}
         assert!(!control_visible(types));Ok(())
     }
+    #[test]fn first_dialog_inspection_failures_are_retried_before_preserving_native(){
+        use capabilities::Preservation;let start=Instant::now();
+        assert!(inspection_retry(Preservation::InspectionUnavailable,start,start+Duration::from_millis(300)));
+        assert!(!inspection_retry(Preservation::InspectionUnavailable,start,start+INSPECTION_GRACE));
+        for reason in [Preservation::MixedSelection,Preservation::AdditionalSelectionAction,Preservation::ConfirmationDropdown]{
+            assert!(!inspection_retry(reason,start,start),"definite caller contracts must never be retried into a takeover");
+        }
+    }
     #[test]fn only_open_dialogs_are_admitted(){for value in ["打开(&O)","Open","选择文件"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
     #[test]fn qq_native_upload_confirm_is_admitted_only_for_its_file_picker(){
         assert!(qq_upload_signature(true,Some("请选择"),"确认"));
-        assert_eq!(qq_upload_kind(true,Some("请选择"),"确认",true),Some(SelectionKind::Files));
-        assert_eq!(qq_upload_kind(true,Some("请选择"),"确认",false),None);
-        assert_eq!(qq_upload_kind(false,Some("请选择"),"确认",true),None);
-        assert_eq!(qq_upload_kind(true,Some("选择文件夹"),"确认",true),None);
-        assert_eq!(qq_upload_kind(true,Some("请选择"),"打开(&O)",true),None);
+        assert!(!qq_upload_signature(false,Some("请选择"),"确认"));
+        assert!(!qq_upload_signature(true,Some("选择文件夹"),"确认"));
+        assert!(!qq_upload_signature(true,Some("请选择"),"打开(&O)"));
         assert_eq!(selection_kind("确认",true,false),None);
     }
     #[test]fn folder_selection_requires_an_explicit_folder_contract(){
@@ -543,31 +597,5 @@ fn run_with_watcher(profile:&Path,stop:&AtomicBool,mut spawn_watcher:impl FnMut(
         for label in ["文件名：","File name:","选择文件夹上传"]{assert!(!directory_label(label));}
     }
     #[test]fn filter_labels_preserve_masks_and_default_to_all(){assert_eq!(pattern("文本文件 (*.txt;*.log)"),"*.txt;*.log");assert_eq!(pattern("文档（*.docx）"),"*.docx");assert_eq!(pattern("Files"),"*");}
-    #[test]fn initial_location_preserves_unc_and_chinese_paths(){
-        use zsdesk_core::model::explorer::ShellLocation;
-        assert_eq!(initial_location(r"地址: E:\中文 资料"),Some(ShellLocation::Path(r"E:\中文 资料".into())));
-        assert_eq!(initial_location(r"Address: \\server\share"),Some(ShellLocation::Path(r"\\server\share".into())));
-        assert_eq!(address_value("地址: "), "");
-        assert_eq!(address_value("Address: Administrator"), "Administrator");
-        assert_eq!(address_value(r"E:\中文 资料"), r"E:\中文 资料");
-    }
-    #[test]
-    #[ignore="Read-only check of an explicitly identified open native dialog"]
-    fn inspect_live_dialog()->Result<()>{
-        let hwnd=std::env::var("ZSDESK_INSPECT_DIALOG")?.parse::<isize>()?;
-        let dialog=HWND(hwnd as *mut _);
-        ensure!(class(dialog)=="#32770","not a native dialog");
-        unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;
-        struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
-        let uia:IUIAutomation=unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}?;
-        let start=Instant::now();
-        let part=parts(dialog);
-        let contract=read_contract(dialog,&part,Some(&uia)).map_err(anyhow::Error::msg)?;
-        let resolved=dialog_location(&contract.address).is_some();
-        let mode=multiple(&uia,part.shell).context("selection mode")?;
-        let action=capabilities::inspect(dialog,&part,Some(contract.kind),Some(&uia)).map_err(|reason|anyhow::anyhow!("{}",reason.key()))?;
-        let (filters,_)=types(part.types);
-        eprintln!("kind={:?} resolved_location={resolved} multiple={mode} native_alternative={action} filters={} inspection_ms={}",contract.kind,filters.len(),start.elapsed().as_millis());
-        Ok(())
-    }
+    #[test]fn initial_location_preserves_unc_and_chinese_paths(){use zsdesk_core::model::explorer::ShellLocation;assert_eq!(initial_location(r"地址: E:\中文 资料"),Some(ShellLocation::Path(r"E:\中文 资料".into())));assert_eq!(initial_location(r"Address: \\server\share"),Some(ShellLocation::Path(r"\\server\share".into())));}
 }

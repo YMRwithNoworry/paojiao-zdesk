@@ -8,6 +8,7 @@
 //! process or its desktop thread exits unexpectedly.
 
 mod fence;
+mod inventory;
 mod host;
 mod menu_worker;
 mod return_to_desktop;
@@ -180,6 +181,14 @@ thread_local! {
     static DEFERRED_QUIT: Cell<bool> = const { Cell::new(false) };
     static SELECTION_INPUT_GENERATION:Cell<u64>=const{Cell::new(1)};
     static DOUBLE_CLICK_ENABLED:Cell<bool>=const{Cell::new(false)};
+    /// Per fence window: its latest left press, and the press that owned the
+    /// capture when a capture-loss cancel had to be deferred.
+    static FENCE_PRESS:RefCell<std::collections::HashMap<isize,u64>>=RefCell::new(std::collections::HashMap::new());
+    static PENDING_CANCEL:RefCell<std::collections::HashMap<isize,u64>>=RefCell::new(std::collections::HashMap::new());
+    static NEXT_PRESS:Cell<u64>=const{Cell::new(1)};
+    /// Last left press on a fence (window, message time, screen point) for
+    /// double-click recognition independent of WM_LBUTTONDBLCLK.
+    static LAST_FENCE_DOWN:Cell<Option<(isize,u32,i32,i32)>>=const{Cell::new(None)};
 }
 
 fn selection_input_generation()->u64{SELECTION_INPUT_GENERATION.with(Cell::get)}
@@ -219,8 +228,12 @@ fn flush_foreground(host: HWND) {
     else { let _=unsafe { KillTimer(Some(host),TIMER_FOREGROUND) }; }
 }
 
-/// Moves a fence in the z-order without the layer guard interfering.
+/// Reveal a pre-positioned fence without touching activation or z-order.
+pub(super) fn show_in_place(hwnd:HWND){
+    let _=unsafe {SetWindowPos(hwnd,None,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOACTIVATE)};
+}
 pub(super) fn set_z(hwnd: HWND, after: HWND) {
+    if unsafe{GetWindow(hwnd,GW_HWNDPREV)}.ok()==Some(after){return;}
     let previous = ALLOW_Z.with(|z| z.replace(true));
     let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
     ALLOW_Z.with(|z| z.set(previous));
@@ -505,8 +518,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER => {
             let done = with_host(|h| {
+                if wp.0 == protocol::HostTimer::PaintIdle as usize {
+                    let _=unsafe{KillTimer(Some(hwnd),wp.0)};
+                    h.release_idle_graphics();
+                }
                 if wp.0 == TIMER_SAVE { h.save_now(); }
-                if wp.0 == TIMER_DESKTOP { let _ = unsafe { KillTimer(Some(h.hwnd), TIMER_DESKTOP) }; h.refresh_desktop(); }
+                if wp.0 == TIMER_DESKTOP { let _ = unsafe { KillTimer(Some(h.hwnd), TIMER_DESKTOP) }; h.queue_inventory(None); }
+                if wp.0 == protocol::HostTimer::Inventory as usize {h.poll_inventory();}
                 if wp.0 == TIMER_ICONS { let _ = unsafe { KillTimer(Some(h.hwnd), TIMER_ICONS) }; h.icons_ready(); }
             });
             // Busy with a modal operation: try again shortly.
@@ -565,7 +583,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 fn point_of(lp: LPARAM) -> POINT { POINT { x: (lp.0 as i16) as i32, y: ((lp.0 >> 16) as i16) as i32 } }
 
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg==WM_NCDESTROY{zsdesk_windows::shell::file_dialogs::release(hwnd);}
+    if msg==WM_NCDESTROY{
+        zsdesk_windows::shell::file_dialogs::release(hwnd);
+        FENCE_PRESS.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
+        PENDING_CANCEL.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
+    }
     if msg != 0 && msg == zsdesk_windows::shell::menu::failure_message() {
         let text = wide(&zsdesk_core::tr_format!("右键菜单加载失败（0x{:08X}），隐藏设置仍保留。" , wp.0 as u32));
         unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), windows::core::PCWSTR(zsdesk_core::i18n::wide("ZSDesk 桌面格子").as_ptr()), MB_OK | MB_ICONWARNING); }
@@ -578,10 +600,22 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     note_selection_input(hwnd,msg);
     if msg==zsdesk_windows::shell::file_transfer::result_message(){file_operation_finished(id,hwnd,wp.0 as u32,lp.0 as usize);return LRESULT(0);}
     match msg {
-        WM_MOUSEMOVE => { if let Some(a) = with_host(|h| h.mouse_move(id, point_of(lp))) { run_after(a); } return LRESULT(0); }
+        WM_MOUSEMOVE => {
+            // Every fence gesture is a held left button. If its WM_LBUTTONUP was
+            // missed, finish the gesture here instead of moving the fence or
+            // starting an OLE drag (which would drop at once) on a released button.
+            let left_down=wp.0 & windows::Win32::System::SystemServices::MK_LBUTTON.0 as usize!=0;
+            if let Some(a) = with_host(|h| {
+                let stale=!left_down&&h.win_index(id).is_some_and(|i|h.fences[i].interaction.is_some());
+                if stale { h.mouse_up(id, point_of(lp)) } else { h.mouse_move(id, point_of(lp)) }
+            }) { run_after(a); }
+            return LRESULT(0);
+        }
         WM_ACTIVATE | WM_SETFOCUS | WM_ENTERMENULOOP | WM_EXITMENULOOP => { request_layer_repair(); }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            if let Some(a) = with_host(|h| h.mouse_down(id, point_of(lp), msg == WM_LBUTTONDBLCLK)) { run_after(a); }
+            note_fence_press(hwnd);
+            let double=fence_double_click(hwnd,msg==WM_LBUTTONDBLCLK);
+            if let Some(a) = with_host(|h| h.mouse_down(id, point_of(lp), double)) { run_after(a); }
             return LRESULT(0);
         }
         WM_LBUTTONUP => { if let Some(a) = with_host(|h| h.mouse_up(id, point_of(lp))) { run_after(a); }
@@ -596,7 +630,14 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if msg==WM_CANCELMODE{return unsafe{DefWindowProcW(hwnd,msg,wp,lp)};}
             return LRESULT(0);
         }
-        WM_TIMER if wp.0==TIMER_CANCEL_INTERACTION=>{cancel_fence_interaction(hwnd,id);return LRESULT(0);}
+        WM_TIMER if wp.0==TIMER_CANCEL_INTERACTION=>{
+            let pending=PENDING_CANCEL.with(|map|map.borrow().get(&(hwnd.0 as isize)).copied());
+            if deferred_cancel_is_stale(pending,last_fence_press(hwnd)){
+                PENDING_CANCEL.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
+                let _=unsafe{KillTimer(Some(hwnd),TIMER_CANCEL_INTERACTION)};
+            }else{cancel_fence_interaction(hwnd,id);}
+            return LRESULT(0);
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN if msg == WM_KEYDOWN => {
             if let Some(a) = with_host(|h| h.key(id, wp.0 as u16)) { run_after(a); }
             return LRESULT(0);
@@ -671,7 +712,7 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER if wp.0 == TIMER_AUTOSCROLL => { with_host(|h| h.rubber_autoscroll(id)); return LRESULT(0); }
         WM_TIMER if wp.0 == TIMER_FOLDER => {
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_FOLDER) };
-            if with_host(|h| h.refresh_folder(id)).is_none() { unsafe { SetTimer(Some(hwnd), TIMER_FOLDER, 500, None); } }
+            if with_host(|h| h.queue_inventory(Some(id))).is_none() { unsafe { SetTimer(Some(hwnd), TIMER_FOLDER, 500, None); } }
             return LRESULT(0);
         }
         WM_RENAME_DONE => {
@@ -690,9 +731,47 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 fn key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool { (unsafe { GetKeyState(key.0 as i32) }) < 0 }
 
+/// Windows does not always turn the second press into WM_LBUTTONDBLCLK when
+/// the first press is the one that activates a hover-expanded fence over
+/// another application. Recognize the pair ourselves with the system limits.
+fn fence_double_click(hwnd:HWND,system_double:bool)->bool{
+    let time=unsafe{GetMessageTime()} as u32;
+    let position=unsafe{GetMessagePos()};
+    let (x,y)=((position&0xFFFF) as i16 as i32,((position>>16)&0xFFFF) as i16 as i32);
+    let limit=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()};
+    let (cx,cy)=(unsafe{GetSystemMetrics(SM_CXDOUBLECLK)},unsafe{GetSystemMetrics(SM_CYDOUBLECLK)});
+    let previous=LAST_FENCE_DOWN.with(Cell::get);
+    let double=system_double||is_double_press(previous,(hwnd.0 as isize,time,x,y),limit,cx,cy);
+    LAST_FENCE_DOWN.with(|slot|slot.set((!double).then_some((hwnd.0 as isize,time,x,y))));
+    double
+}
+fn is_double_press(previous:Option<(isize,u32,i32,i32)>,current:(isize,u32,i32,i32),limit:u32,cx:i32,cy:i32)->bool{
+    previous.is_some_and(|(window,time,x,y)|window==current.0&&current.1.wrapping_sub(time)<=limit
+        &&(current.2-x).abs()<=cx.max(0)/2&&(current.3-y).abs()<=cy.max(0)/2)
+}
+
+fn note_fence_press(hwnd:HWND){
+    let press=NEXT_PRESS.with(|next|{let value=next.get();next.set(value.wrapping_add(1).max(1));value});
+    FENCE_PRESS.with(|map|{map.borrow_mut().insert(hwnd.0 as isize,press);});
+}
+fn last_fence_press(hwnd:HWND)->u64{FENCE_PRESS.with(|map|map.borrow().get(&(hwnd.0 as isize)).copied().unwrap_or(0))}
+/// A deferred cancel belongs to the press that owned the capture. Once the
+/// fence has received a newer press, that gesture is already gone and the
+/// new one must survive.
+fn deferred_cancel_is_stale(pending:Option<u64>,last_press:u64)->bool{pending.is_some_and(|press|press!=last_press)}
+
 fn cancel_fence_interaction(hwnd:HWND,id:u64){
-    if with_host(|host|host.capture_lost(id)).is_some(){let _=unsafe{KillTimer(Some(hwnd),TIMER_CANCEL_INTERACTION)};}
-    else{unsafe{SetTimer(Some(hwnd),TIMER_CANCEL_INTERACTION,30,None);}}
+    if with_host(|host|host.capture_lost(id)).is_some(){
+        PENDING_CANCEL.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
+        let _=unsafe{KillTimer(Some(hwnd),TIMER_CANCEL_INTERACTION)};
+    }else{
+        // The host is borrowed, e.g. mouse_up's own ReleaseCapture. While icons
+        // load the retry timer can arrive after the next press; it must only
+        // cancel the gesture that lost capture, never the newer one.
+        let press=last_fence_press(hwnd);
+        PENDING_CANCEL.with(|map|{map.borrow_mut().insert(hwnd.0 as isize,press);});
+        unsafe{SetTimer(Some(hwnd),TIMER_CANCEL_INTERACTION,30,None);}
+    }
     // WM_CAPTURECHANGED can name another window. Release only capture still
     // owned by this fence, after the mutable host borrow has ended.
     if unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()}==hwnd{let _=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture()};}
@@ -1494,6 +1573,27 @@ mod tests {
             assert_eq!(serde_json::from_slice::<DesktopCommand>(&bytes).unwrap(), command);
         }
     }
+    #[test]
+    fn fence_double_press_uses_window_time_and_distance_limits() {
+        let first=Some((7isize,1000u32,100,100));
+        assert!(is_double_press(first,(7,1300,101,102),500,4,4));
+        assert!(!is_double_press(first,(8,1300,100,100),500,4,4), "another fence");
+        assert!(!is_double_press(first,(7,1600,100,100),500,4,4), "too slow");
+        assert!(!is_double_press(first,(7,1300,110,100),500,4,4), "too far");
+        assert!(is_double_press(Some((7,u32::MAX-100,5,5)),(7,200,5,5),500,4,4), "tick wrap");
+        assert!(!is_double_press(None,(7,1300,100,100),500,4,4));
+    }
+
+    #[test]
+    fn deferred_capture_cancel_never_targets_a_newer_press() {
+        // Capture was lost during press 7; the retry arrives before any new press.
+        assert!(!deferred_cancel_is_stale(Some(7), 7));
+        // The retry arrives after press 8 started a new gesture: leave it alone.
+        assert!(deferred_cancel_is_stale(Some(7), 8));
+        // A cancel requested directly by the timer path without a record still runs.
+        assert!(!deferred_cancel_is_stale(None, 8));
+    }
+
     #[test]
     fn instance_keys_ignore_case() {
         assert_eq!(instance_key(std::path::Path::new(r"C:\A\b.json")), instance_key(std::path::Path::new(r"c:\a\B.json")));

@@ -158,6 +158,34 @@ pub const COMMAND_BAR_CHOICES: &[(&str, CommandBarItem)] = &[
     ("更多", CommandBarItem::More), ("预览", CommandBarItem::PreviewPane),
 ];
 
+/// Adds, edits and orders user-defined command-bar buttons. Ids start with
+/// `custom-command-` and are handled by the window host.
+pub fn custom_commands_menu(bar: &CommandBarPreferences) -> Vec<MenuItemSpec> {
+    let mut items = vec![
+        item(zsdesk_core::i18n::text("添加自定义命令…"), "custom-command-add"),
+        submenu(zsdesk_core::i18n::text("从模板添加"), zsdesk_core::model::explorer::custom_command_templates().into_iter()
+            .map(|(key, label, _)| item(zsdesk_core::i18n::text(label), &format!("custom-command-template-{key}"))).collect()),
+    ];
+    if !bar.custom.is_empty() { items.push(MenuItemSpec::Separator); }
+    let last = bar.custom.len().saturating_sub(1);
+    for (index, command) in bar.custom.iter().enumerate() {
+        let name = if command.name.trim().is_empty() { command.command.trim() } else { command.name.trim() };
+        items.push(submenu(&name.replace('&', "&&"), custom_command_actions(index, last)));
+    }
+    items
+}
+
+/// Edit, move and delete actions for one custom button.
+pub fn custom_command_actions(index: usize, last: usize) -> Vec<MenuItemSpec> {
+    vec![
+        item(zsdesk_core::i18n::text("编辑…"), &format!("custom-command-edit-{index}")),
+        entry(zsdesk_core::i18n::text("左移"), &format!("custom-command-left-{index}"), index > 0, false),
+        entry(zsdesk_core::i18n::text("右移"), &format!("custom-command-right-{index}"), index < last, false),
+        MenuItemSpec::Separator,
+        item(zsdesk_core::i18n::text("删除"), &format!("custom-command-delete-{index}")),
+    ]
+}
+
 /// A submenu whose id selects its glyph in [`command_glyph`].
 pub fn group(label: &str, id: &str, items: Vec<MenuItemSpec>) -> MenuItemSpec {
     MenuItemSpec::Submenu { id: Some(id.into()), label: label.into(), enabled: true, menu: menu(items) }
@@ -185,6 +213,8 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     }).collect();
     buttons.push(MenuItemSpec::Separator);
     buttons.push(item(zsdesk_core::i18n::text("恢复默认按钮"), "command-bar-defaults"));
+    buttons.push(MenuItemSpec::Separator);
+    buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
@@ -217,7 +247,13 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("隐藏分割线"),"navigation-divider-hidden",true,ui.navigation_divider==NavigationDivider::Hidden),
             ]),
         submenu(zsdesk_core::i18n::text("导航窗格选项"), vec![
+            item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
+            submenu(zsdesk_core::i18n::text("库"),vec![
+                entry(zsdesk_core::i18n::text("跟随系统"),"navigation-libraries-system",true,ui.navigation_show_libraries.is_none()),
+                entry(zsdesk_core::i18n::text("显示库"),"navigation-libraries-show",true,ui.navigation_show_libraries==Some(true)),
+                entry(zsdesk_core::i18n::text("隐藏库"),"navigation-libraries-hide",true,ui.navigation_show_libraries==Some(false)),
+            ]),
             entry(zsdesk_core::i18n::text("显示回收站"), "navigation-recycle-bin", true, ui.navigation_show_recycle_bin),
             entry(zsdesk_core::i18n::text("显示网络"), "navigation-network", true, ui.navigation_show_network),
             MenuItemSpec::Separator,
@@ -234,6 +270,18 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
         entry(zsdesk_core::i18n::text("标签栏在上方"), "tab-placement-top", true, ui.tab_placement == TabPlacement::Top),
         entry(zsdesk_core::i18n::text("标签栏在左侧"), "tab-placement-left", true, ui.tab_placement == TabPlacement::Left),
         entry(zsdesk_core::i18n::text("标签栏在右侧"), "tab-placement-right", true, ui.tab_placement == TabPlacement::Right),
+        submenu(zsdesk_core::i18n::text("标签页圆角"), vec![
+            entry(zsdesk_core::i18n::text("默认"),"tab-radius-default",true,ui.tab_style.radius.is_none()),
+            entry("0 DIP","tab-radius-0",true,ui.tab_style.radius==Some(0)),
+            entry("4 DIP","tab-radius-4",true,ui.tab_style.radius==Some(4)),
+            entry("8 DIP","tab-radius-8",true,ui.tab_style.radius==Some(8)),
+            entry("12 DIP","tab-radius-12",true,ui.tab_style.radius==Some(12)),
+        ]),
+        submenu(zsdesk_core::i18n::text("标签页配色"),vec![
+            item(zsdesk_core::i18n::text("当前标签颜色…"),"tab-color-selected"),
+            item(zsdesk_core::i18n::text("其他标签颜色…"),"tab-color-inactive"),
+            item(zsdesk_core::i18n::text("恢复主题配色"),"tab-color-default"),
+        ]),
         entry(zsdesk_core::i18n::text("紧凑侧边标签"), "side-tabs-compact", true, ui.side_tabs_compact),
         entry(zsdesk_core::i18n::text("恢复侧边标签宽度"), "side-tabs-width-reset", ui.tab_placement != TabPlacement::Top, false),
         MenuItemSpec::Separator,
@@ -257,6 +305,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
+        item(zsdesk_core::i18n::text("文件颜色标签…"), "file-colors"),
         entry(zsdesk_core::i18n::text("双击空白处返回上一级"),"double-click-blank-up",true,ui.double_click_blank_up),
         entry(zsdesk_core::i18n::text("单击文件夹空白处返回上一级"),"single-click-blank-up",true,ui.single_click_blank_up),
         submenu(zsdesk_core::i18n::text("空格预览方式"),vec![
@@ -280,6 +329,7 @@ fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
 fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
     let builtin=ui.search_backend.is_builtin();
     group(zsdesk_core::i18n::text("搜索"), "settings-search", vec![
+        item(zsdesk_core::i18n::text("筛选当前文件夹… (Ctrl+Shift+F)"), "folder-filter"),
         entry(zsdesk_core::i18n::text("自带搜索"), "search-backend-native", true, builtin),
         entry(zsdesk_core::i18n::text("Everything 搜索"), "search-backend-everything", true, !builtin),
         submenu(zsdesk_core::i18n::text("自带搜索选项"),vec![
@@ -291,34 +341,41 @@ fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
             entry(zsdesk_core::i18n::text("空闲 15 分钟释放索引"), "search-native-idle-900",builtin,ui.search_idle_seconds==900),
         ]),
         MenuItemSpec::Separator,
-        entry(zsdesk_core::i18n::text("搜索全部本地磁盘"), "search-all-files", true, ui.search_all_files),
-        entry(zsdesk_core::i18n::text("仅搜索当前文件夹"), "search-current-folder", true, !ui.search_all_files),
+        entry(zsdesk_core::i18n::text("搜索全部本地磁盘"), "search-all-files", true, ui.search_all_files && !ui.search_switch_scope),
+        entry(zsdesk_core::i18n::text("仅搜索当前文件夹"), "search-current-folder", true, !ui.search_all_files && !ui.search_switch_scope),
+        entry(zsdesk_core::i18n::text("按位置搜索（可快速切换）"), "search-switch-scope", true, ui.search_switch_scope),
+        entry(zsdesk_core::i18n::text("搜索已安装的应用"), "search-applications", true, ui.search_applications),
         entry(zsdesk_core::i18n::text("显示文件夹大小"), "everything-folder-sizes", true, ui.everything_folder_sizes),
         MenuItemSpec::Separator,
         item(zsdesk_core::i18n::text("重建文件名索引"), "search-rebuild-index"),
         entry(zsdesk_core::i18n::text("Everything 索引设置…"), "search-index-settings",!builtin,false),
-        entry(zsdesk_core::i18n::text("启用 Everything 索引服务…"), "search-everything-service",!builtin,false),
-        entry(zsdesk_core::i18n::text("选择已安装的 Everything…"), "search-everything-program",!builtin,ui.everything_executable.is_some()),
-        entry(zsdesk_core::i18n::text("自动选择已安装或内置 Everything"), "search-everything-auto",!builtin,ui.everything_executable.is_none()),
+        entry(zsdesk_core::i18n::text("选择已安装的 Everything…"), "search-everything-program",true,ui.everything_executable.is_some()),
+        entry(zsdesk_core::i18n::text("解除 Everything 绑定"), "search-everything-clear",ui.everything_executable.is_some(),false),
         item(zsdesk_core::i18n::text("搜索引擎状态…"), "search-engine-status"),
     ])
 }
 
 /// Applies a recognized settings choice; the host then saves and relayouts.
-pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"search-everything-program"|"startup-folder"|"new-tab-folder")}
+pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"folder-filter"|"quick-access-remove"|"file-colors"|"local-keys"|"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
 
 /// Settings entries that run an action instead of toggling a preference.
 pub fn interface_action(choice:&str)->bool{
-    matches!(choice,"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-everything-service"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
+    matches!(choice,"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
+        // Custom command management opens dialogs in the window host.
+        ||choice.starts_with("custom-command-")
 }
 
 pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
     match choice {
         "command-bar-visible" => ui.command_bar.visible = !ui.command_bar.visible,
-        "command-bar-defaults" => ui.command_bar = CommandBarPreferences::default(),
+        // Built-in buttons only; user-defined commands are kept.
+        "command-bar-defaults" => ui.command_bar = CommandBarPreferences { custom: std::mem::take(&mut ui.command_bar.custom), ..Default::default() },
         "interface-navigation" => ui.show_tree = !ui.show_tree,
         "navigation-auto-expand" => ui.navigation_auto_expand = Some(!ui.navigation_auto_expand.unwrap_or(false)),
         "navigation-expand-system" => ui.navigation_auto_expand = None,
+        "navigation-libraries-system"=>ui.navigation_show_libraries=None,
+        "navigation-libraries-show"=>ui.navigation_show_libraries=Some(true),
+        "navigation-libraries-hide"=>ui.navigation_show_libraries=Some(false),
         "navigation-recycle-bin"=>ui.navigation_show_recycle_bin=!ui.navigation_show_recycle_bin,
         "navigation-network"=>ui.navigation_show_network=!ui.navigation_show_network,
         "navigation-this-pc-auto"=>ui.navigation_expand_this_pc=None,
@@ -354,6 +411,12 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         }
         "close-window-last-tab"=>ui.close_window_on_last_tab=!ui.close_window_on_last_tab,
         "show-tab-count"|"show-tab-list"=>{let visible=!ui.tab_count_button_visible();ui.show_tab_count=visible;ui.show_tab_list=visible;},
+        "tab-radius-default" => ui.tab_style.radius=None,
+        "tab-radius-0" => ui.tab_style.radius=Some(0),
+        "tab-radius-4" => ui.tab_style.radius=Some(4),
+        "tab-radius-8" => ui.tab_style.radius=Some(8),
+        "tab-radius-12" => ui.tab_style.radius=Some(12),
+        "tab-color-default" => {ui.tab_style.selected_color=None;ui.tab_style.inactive_color=None;}
         "tab-selection-emphasis"=>ui.tab_selection_emphasis=!ui.tab_selection_emphasis,
         "mouse-gestures" => ui.mouse_gestures = !ui.mouse_gestures,
         "everything-folder-sizes" => ui.everything_folder_sizes = !ui.everything_folder_sizes,
@@ -372,7 +435,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "preview-provider-wps" => ui.preview_provider = PreviewProviderPreference::Wps,
         "search-backend-auto"|"search-backend-native"|"search-backend-directory" => ui.search_backend = SearchBackendPreference::NativeNtfs,
         "search-backend-everything"=>ui.search_backend=SearchBackendPreference::Everything,
-        "search-everything-auto"=>ui.everything_executable=None,
+        "search-everything-clear"=>{ui.everything_executable=None;ui.search_backend=SearchBackendPreference::NativeNtfs;}
         "search-native-development"=>ui.search_include_development=!ui.search_include_development,
         "search-native-metadata"=>ui.search_index_metadata=!ui.search_index_metadata,
         "search-native-pinyin"=>ui.search_pinyin_initials=!ui.search_pinyin_initials,
@@ -380,8 +443,10 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "search-native-idle-300"=>ui.search_idle_seconds=300,
         "search-native-idle-900"=>ui.search_idle_seconds=900,
         "hover-preview" => ui.hover_preview = !ui.hover_preview,
-        "search-all-files" => ui.search_all_files = true,
-        "search-current-folder" => ui.search_all_files = false,
+        "search-all-files" => { ui.search_all_files = true; ui.search_switch_scope = false; },
+        "search-current-folder" => { ui.search_all_files = false; ui.search_switch_scope = false; },
+        "search-switch-scope" => ui.search_switch_scope = true,
+        "search-applications" => ui.search_applications = !ui.search_applications,
         _ => {
             let Some(item) = choice.strip_prefix("command-bar-item-").and_then(CommandBarItem::from_key) else { return false };
             let visible = ui.command_bar.item_visible(item);
@@ -473,6 +538,7 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
     items.push(group(zsdesk_core::i18n::text("右键菜单"), "settings-context-menu",
         context_menu_settings_menu(&ui.context_menu).items));
     if themed { items.push(group(zsdesk_core::i18n::text("主题与材质"), "settings-appearance", appearance_menu(&ui.appearance).items)); }
+    else { items.push(group(zsdesk_core::i18n::text("界面颜色"), "settings-appearance", color_items(ui.appearance.color_scheme))); }
     if let Some(running) = state.desktop_running {
         items.push(group(zsdesk_core::i18n::text("桌面格子"), "settings-desktop", vec![
             item(if running { zsdesk_core::i18n::text("显示桌面格子") } else { zsdesk_core::i18n::text("启动桌面格子") }, "desktop-start"),
@@ -502,7 +568,11 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
     items.extend([
         MenuItemSpec::Separator,
         item(zsdesk_core::i18n::text("文件夹选项"), "folder-options"),
-        item(zsdesk_core::i18n::text("键盘快捷键"), "shortcuts"),
+        submenu(zsdesk_core::i18n::text("键盘快捷键"),vec![
+            item(zsdesk_core::i18n::text("自定义文件窗口快捷键…"),"local-keys"),
+            item(zsdesk_core::i18n::text("搜索快捷键设置"),"shortcuts-global"),
+            item(zsdesk_core::i18n::text("查看快捷键列表"),"shortcuts"),
+        ]),
         item(zsdesk_core::i18n::text("诊断日志…"), "diagnostics"),
         item(zsdesk_core::i18n::text("关于 ZSDesk"), "about"),
     ]);
@@ -512,17 +582,23 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
 /// Material and color are two independent choices.
 pub fn appearance_menu(preferences: &AppearancePreferences) -> MenuSpec {
     let backdrop = preferences.backdrop;
-    let scheme = preferences.color_scheme;
-    menu(vec![
+    let mut items = vec![
         entry(zsdesk_core::i18n::text("材质：跟随系统"), "appearance-backdrop-system", true, backdrop == BackdropStyle::System),
         entry(zsdesk_core::i18n::text("材质：Mica"), "appearance-mica", true, backdrop == BackdropStyle::Mica),
         entry(zsdesk_core::i18n::text("材质：亚克力"), "appearance-acrylic", true, backdrop == BackdropStyle::Acrylic),
         entry(zsdesk_core::i18n::text("材质：纯色"), "appearance-solid", true, backdrop == BackdropStyle::Solid),
         MenuItemSpec::Separator,
+    ];
+    items.extend(color_items(preferences.color_scheme));
+    menu(items)
+}
+
+fn color_items(scheme:ColorScheme)->Vec<MenuItemSpec> {
+    vec![
         entry(zsdesk_core::i18n::text("颜色：跟随系统"), "appearance-color-system", true, scheme == ColorScheme::System),
         entry(zsdesk_core::i18n::text("颜色：浅色"), "appearance-color-light", true, scheme == ColorScheme::Light),
         entry(zsdesk_core::i18n::text("颜色：深色"), "appearance-color-dark", true, scheme == ColorScheme::Dark),
-    ])
+    ]
 }
 
 pub fn apply_appearance(preferences: &mut AppearancePreferences, choice: &str) -> bool {
@@ -679,9 +755,24 @@ mod tests {
         assert_eq!(ui.command_bar, CommandBarPreferences::default());
         assert!(!ui.show_bookmarks, "restoring command buttons must preserve the bookmark preference");
         assert_eq!(COMMAND_BAR_CHOICES.len(), CommandBarItem::ALL.len());
+        // Restoring built-in buttons keeps user-defined commands.
+        ui.command_bar.custom = vec![Default::default()];
+        let ids = nested_ids(&interface_settings_menu(&ui));
+        for id in ["custom-command-add", "custom-command-template-codex", "custom-command-edit-0", "custom-command-delete-0"] {
+            assert!(ids.contains(&id.to_string()) && interface_action(id), "{id}");
+        }
+        assert!(apply_interface_setting(&mut ui, "command-bar-defaults"));
+        assert_eq!(ui.command_bar.custom.len(), 1);
     }
     #[test]
     fn navigation_expansion_is_an_explicit_reversible_preference() {
+        let mut libraries=ExplorerUi::default();
+        assert_eq!(libraries.navigation_show_libraries,None);
+        for (id,expected) in [("navigation-libraries-hide",Some(false)),("navigation-libraries-show",Some(true)),("navigation-libraries-system",None)]{
+            assert!(nested_ids(&interface_settings_menu(&libraries)).contains(&id.to_string()));
+            assert!(apply_interface_setting(&mut libraries,id));
+            assert_eq!(libraries.navigation_show_libraries,expected);
+        }
         let mut ui=ExplorerUi::default();
         assert_eq!(ui.navigation_auto_expand, None);
         assert!(nested_ids(&interface_settings_menu(&ui)).contains(&"navigation-auto-expand".into()));
@@ -778,7 +869,7 @@ mod tests {
     }
     #[test]
     fn search_backends_are_explicit_and_never_map_native_to_everything(){
-        let mut ui=ExplorerUi::default();assert!(!ui.search_backend.is_builtin());
+        let mut ui=ExplorerUi::default();assert!(ui.search_backend.is_builtin());
         assert!(apply_interface_setting(&mut ui,"search-backend-everything"));assert_eq!(ui.search_backend,SearchBackendPreference::Everything);
         for id in ["search-backend-native","search-backend-auto","search-backend-directory"]{
             assert!(apply_interface_setting(&mut ui,id));assert_eq!(ui.search_backend,SearchBackendPreference::NativeNtfs);
@@ -787,7 +878,7 @@ mod tests {
         assert!(apply_interface_setting(&mut ui,"search-native-metadata"));assert!(ui.search_index_metadata);assert!(ui.search_backend.is_builtin());
     }
     #[test]
-    fn everything_program_choice_is_visible_and_can_return_to_auto(){
+    fn everything_program_choice_is_visible_and_can_be_cleared(){
         fn checked(ui:&ExplorerUi,id:&str)->bool{
             let MenuItemSpec::Submenu{menu,..}=search_settings(ui)else{panic!("search group")};
             menu.items.iter().any(|item|matches!(item,MenuItemSpec::Command{command:UiCommand::Custom{id:key,..},checked:true,..} if key==id))
@@ -795,10 +886,10 @@ mod tests {
         let mut ui=ExplorerUi::default();ui.search_backend=SearchBackendPreference::Everything;
         ui.everything_executable=Some(r"E:\Apps\Everything.exe".into());
         let preferences=ui.search_preferences();let mut reopened=ExplorerUi::default();reopened.apply_search_preferences(&preferences);
-        assert!(checked(&reopened,"search-everything-program")&&!checked(&reopened,"search-everything-auto"));
-        assert!(apply_interface_setting(&mut reopened,"search-everything-auto"));
-        assert!(reopened.everything_executable.is_none()&&checked(&reopened,"search-everything-auto")&&!checked(&reopened,"search-everything-program"));
-        assert_eq!(reopened.search_backend,SearchBackendPreference::Everything);
+        assert!(checked(&reopened,"search-everything-program")&&!checked(&reopened,"search-everything-clear"));
+        assert!(apply_interface_setting(&mut reopened,"search-everything-clear"));
+        assert!(reopened.everything_executable.is_none()&&!checked(&reopened,"search-everything-clear")&&!checked(&reopened,"search-everything-program"));
+        assert!(reopened.search_backend.is_builtin());
         assert!(interface_action("search-engine-status"));
     }
 

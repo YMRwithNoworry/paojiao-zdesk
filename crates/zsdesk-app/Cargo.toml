@@ -20,7 +20,6 @@ roxmltree = "0.21.1"
 sha2 = "0.10.9"
 blake3 = "=1.8.2"
 aes = "0.8.4"
-pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 zsui = { path = "../../../zsui", default-features = false, features = ["button", "auto-suggest", "toggle-button", "table", "windows-gdi"] }
 
 [features]
@@ -42,9 +41,10 @@ path = "examples/enum_probe.rs"
 required-features = []
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem","Win32_UI_Controls_Dialogs"] }
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
+  "Data_Pdf", "Graphics_Imaging", "Storage_Streams",
   "Win32_Foundation",
   "Win32_Media_MediaFoundation",
   "Win32_Networking_WinHttp",
@@ -85,6 +85,13 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_Input_Ime",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+# Generates the compact initials table used by filename search.
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
+
+[dev-dependencies]
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

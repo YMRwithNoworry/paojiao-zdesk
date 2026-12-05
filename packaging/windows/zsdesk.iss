@@ -39,6 +39,10 @@
 #error The executable or verified package manifest is missing
 #endif
 
+#if FileExists(SourceDir + "\engines\everything\Everything.exe")
+#error Everything must be supplied separately by the user
+#endif
+
 [Setup]
 AppId={#ProductAppId}
 AppName={#ProductName}
@@ -69,7 +73,7 @@ WizardResizable=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.18362
+MinVersion=10.0.17763
 SetupIconFile=..\..\crates\zsdesk-app\resources\zsdesk.ico
 UninstallDisplayIcon={app}\ZSDesk.exe
 CloseApplications=yes
@@ -93,15 +97,14 @@ Source: "setup-logo-2x.bmp"; Flags: dontcopy
 Source: "setup-button.bmp"; Flags: dontcopy
 Source: "setup-button-2x.bmp"; Flags: dontcopy
 Source: "{#SourceDir}\ZSDesk.exe"; DestName: "ZSDesk-update-helper.exe"; Flags: dontcopy
-Source: "{#SourceDir}\msvcp140.dll"; Flags: dontcopy
-Source: "{#SourceDir}\vcruntime140.dll"; Flags: dontcopy
-Source: "{#SourceDir}\vcruntime140_1.dll"; Flags: dontcopy
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "ZSDeskWindowHook-*.dll,\engines\everything\Everything.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
-#if FileExists(SourceDir + "\engines\everything\Everything.exe")
-#define EngineHash GetSHA256OfFile(SourceDir + "\engines\everything\Everything.exe")
-Source: "{#SourceDir}\engines\everything\Everything.exe"; DestDir: "{app}\engines\everything"; Flags: ignoreversion; Check: NeedsSearchEngine
-#endif
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "ZSDeskWindowHook-*.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\ZSDeskWindowHook-*.dll"; DestDir: "{app}"; Flags: onlyifdoesntexist
+
+[InstallDelete]
+; ZSDesk.exe links the C/C++ runtime statically; earlier versions installed these DLLs beside it.
+Type: files; Name: "{app}\msvcp140.dll"
+Type: files; Name: "{app}\vcruntime140.dll"
+Type: files; Name: "{app}\vcruntime140_1.dll"
 
 [Icons]
 Name: "{group}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModelID: "{#ProductModelId}"; Check: not WizardNoIcons
@@ -192,27 +195,10 @@ var
   OriginalLogin: Integer;
   HelperReady: Boolean;
 
-#ifdef EngineHash
-function NeedsSearchEngine: Boolean;
-var
-  Target: String;
-begin
-  Target := ExpandConstant('{app}\engines\everything\Everything.exe');
-  Result := True;
-  if FileExists(Target) then begin
-    Result := CompareText(GetSHA256OfFile(Target), '{#EngineHash}') <> 0;
-    if not Result then Log('Keeping the identical Everything service executable.');
-  end;
-end;
-#endif
-
 procedure ExtractUpdateHelper;
 begin
   if HelperReady then Exit;
   ExtractTemporaryFile('ZSDesk-update-helper.exe');
-  ExtractTemporaryFile('msvcp140.dll');
-  ExtractTemporaryFile('vcruntime140.dll');
-  ExtractTemporaryFile('vcruntime140_1.dll');
   HelperReady := True;
 end;
 

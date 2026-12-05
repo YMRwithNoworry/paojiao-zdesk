@@ -18,6 +18,41 @@ pub(super) struct ImagePreview {pub width:u32,pub height:u32,pub pixels:Vec<u8>,
 #[derive(Debug,serde::Serialize)]
 pub(super) struct DecodeStats {source:[u32;2],native:[u32;2],orientation:u16,color_managed:bool}
 
+pub(super) fn shell_thumbnail(path: &Path, width: i32, height: i32, background: u32) -> Result<ImagePreview> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{Foundation::SIZE, Graphics::Gdi::{DeleteObject,HBITMAP},
+        UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY}};
+    let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let item: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }?;
+    struct Bitmap(HBITMAP);
+    impl Drop for Bitmap {fn drop(&mut self) {unsafe {let _ = DeleteObject(self.0.into());}}}
+    let size = SIZE { cx: width.clamp(1, MAX_BITMAP_WIDTH as i32), cy: height.clamp(1, MAX_BITMAP_HEIGHT as i32) };
+    let bmp = Bitmap(unsafe { item.GetImage(size, SIIGBF_THUMBNAILONLY) }?);
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
+    let image = unsafe { factory.CreateBitmapFromHBITMAP(bmp.0, Default::default(), WICBitmapUseAlpha) }?;
+    let converter = unsafe { factory.CreateFormatConverter() }?;
+    unsafe { converter.Initialize(&image, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom) }?;
+    let (mut w,mut h)=(0,0);
+    unsafe { converter.GetSize(&mut w,&mut h) }?;
+    let (stride,count)=checked_bytes(w,h,4,MAX_NATIVE_BYTES)?;
+    let mut pixels=vec![0u8;count];
+    unsafe { converter.CopyPixels(ptr::null(),stride,&mut pixels) }?;
+    for pixel in pixels.chunks_exact_mut(4) {
+        let transparent = 255 - u32::from(pixel[3]);
+        for (channel, shift) in [16,8,0].into_iter().enumerate() {
+            pixel[channel] = (u32::from(pixel[channel]) + ((background >> shift) & 255) * transparent / 255).min(255) as u8;
+        }
+        pixel[3]=255;
+    }
+    Ok(ImagePreview {width:w,height:h,pixels,#[cfg(test)] stats:DecodeStats{source:[w,h],native:[w,h],orientation:1,color_managed:false}})
+}
+
+pub(super) fn page_bitmap(width:u32,height:u32,pixels:Vec<u8>)->Result<ImagePreview>{
+    let (_,bytes)=checked_bytes(width,height,4,MAX_NATIVE_BYTES)?;
+    ensure!(bytes==pixels.len(),"Invalid PDF page buffer");
+    Ok(ImagePreview{width,height,pixels,#[cfg(test)]stats:DecodeStats{source:[width,height],native:[width,height],orientation:1,color_managed:false}})
+}
+
 pub(super) fn dimensions_allowed(width:u32,height:u32)->bool{
     width>0&&height>0&&width<=100_000&&height<=100_000&&u64::from(width)*u64::from(height)<=MAX_SOURCE_PIXELS
 }

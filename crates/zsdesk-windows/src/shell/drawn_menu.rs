@@ -16,6 +16,16 @@ use super::ContextMenuOptions;
 #[path="drawn_menu/command_icons.rs"]
 mod command_icons;
 
+/// The file window and the context menu use the same 16-DIP outlines.
+pub fn paint_command_icon(cv:&Canvas,rect:RectF,command:zsdesk_core::model::explorer::CommandBarItem,
+    ink:Color,accent:Color,paper:Color) {
+    command_icons::Icon{cv,rect,ink,accent,paper}.command(command);
+}
+/// Draws one of the built-in icons offered for custom command-bar buttons.
+pub fn paint_custom_command_icon(cv:&Canvas,rect:RectF,key:&str,ink:Color,accent:Color,paper:Color) {
+    command_icons::Icon{cv,rect,ink,accent,paper}.custom(key);
+}
+
 const CLASS:windows::core::PCWSTR=w!("ZSDesk.ShellFlyout");
 const TIMER:usize=0x5a53464c;
 const MAX_ITEMS:usize=16384;

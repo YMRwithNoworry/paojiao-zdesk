@@ -288,12 +288,20 @@ impl IconLoader {
     }
 
     pub fn take_ready(&self) -> Vec<IconResult> {
-        let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
-        let ready: Vec<_> = state.ready.drain(..).collect();
-        for result in &ready { if result.final_result{state.pending.remove(&result.token);} }
-        state.ready_bytes = 0;
+        self.take_batch(usize::MAX).0
+    }
+
+    pub fn take_batch(&self,limit:usize)->(Vec<IconResult>,bool){
+        let mut state=self.shared.0.lock().unwrap_or_else(|p|p.into_inner());
+        let count=limit.min(state.ready.len());
+        let batch:Vec<_>=state.ready.drain(..count).collect();
+        for item in &batch{
+            state.ready_bytes=state.ready_bytes.saturating_sub(item.pixel_bytes);
+            if item.final_result{state.pending.remove(&item.token);}
+        }
+        let more=!state.ready.is_empty();
         self.shared.1.notify_all();
-        ready
+        (batch,more)
     }
 
     /// Cancels queued/stale work without interrupting a Shell extension mid-call.

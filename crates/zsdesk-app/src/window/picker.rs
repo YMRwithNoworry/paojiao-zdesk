@@ -1,6 +1,6 @@
 //! File selection uses the ordinary explorer window and its existing tabs.
 use super::*;
-use std::{path::{Path,PathBuf},sync::mpsc::{self,Sender},time::Duration};
+use std::{path::{Path,PathBuf},sync::mpsc::Sender};
 use zsdesk_windows::gfx::{Canvas,RectF};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 #[cfg(test)]#[path="picker_regression.rs"]mod native_tests;
@@ -8,13 +8,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 pub(crate) const MARKER:PCWSTR=windows::core::w!("ZSDesk.FilePicker.v1");
 pub(super) const ACCEPT:usize=7301;
 pub(super) const CANCEL:usize=7302;
-pub(crate) const NAME:usize=7303;
+const NAME:usize=7303;
 const FILTER:usize=7304;
-pub(crate) const USE_NATIVE:usize=7305;
-#[cfg(test)]pub(crate) const TEST_ACCEPT_EDIT:usize=7306;
+const USE_ORIGINAL:usize=7305;
 const FOOTER_H:i32=76;
 pub(crate) const WM_NATIVE_REPLY:u32=WM_APP+147;
-#[derive(Clone,Copy)]pub(crate) enum NativeReply{Accepted=1,Cancelled=2,Rejected=3,Waiting=4,Fallback=5}
+#[derive(Clone,Copy)]pub(crate) enum NativeReply{Accepted=1,Cancelled=2,Rejected=3,Waiting=4,Fallback=5,MobileUpload=6}
 pub(crate) fn native_reply(window:isize,token:u64,reply:NativeReply)->bool{
     let window=HWND(window as*mut _);
     if unsafe{GetPropW(window,MARKER)}.0 as usize!=token as usize{return false;}
@@ -29,14 +28,14 @@ impl SelectionKind{
     pub fn title(self)->&'static str{if self.folders(){zsdesk_core::i18n::text("选择文件夹")}else{zsdesk_core::i18n::text("选择文件")}}
 }
 #[derive(Clone)]pub(crate) struct Options{
-    pub token:u64,pub title:String,pub initial:ShellLocation,pub multiple:bool,pub kind:SelectionKind,
-    pub initial_name:String,pub types:Vec<FileType>,pub filter:usize,pub use_native:bool,pub events:Sender<Event>,
+    pub owner:Option<(isize,u32)>,pub token:u64,pub title:String,pub initial:ShellLocation,pub multiple:bool,pub kind:SelectionKind,
+    pub initial_name:String,pub types:Vec<FileType>,pub filter:usize,pub events:Sender<Event>,
 }
 #[derive(Clone,Debug,Default)]pub(crate) enum Outcome{
     Selected{paths:Vec<PathBuf>,filter:usize},
     #[default] Cancelled,
 }
-pub(crate) enum Event{Ready{token:u64,window:isize,use_native:bool,show:Sender<()>},UseNative{token:u64},Submit{token:u64,outcome:Outcome},Finished{token:u64,result:Result<Outcome,String>}}
+pub(crate) enum Event{Ready{token:u64,window:isize},UseOriginal{token:u64},Submit{token:u64,outcome:Outcome},Finished{token:u64,result:Result<Outcome,String>}}
 #[derive(Default)]struct Submission{waiting:bool,cancel_requested:bool,confirmed:bool,selected:Option<Outcome>}
 impl Submission{
     fn begin(&mut self,outcome:&Outcome)->bool{
@@ -50,25 +49,17 @@ impl Submission{
             NativeReply::Accepted=>{self.confirmed=true;self.waiting=false;self.selected.take()},
             NativeReply::Cancelled|NativeReply::Fallback=>{self.confirmed=true;self.waiting=false;Some(Outcome::Cancelled)},
             NativeReply::Rejected=>{self.waiting=false;self.cancel_requested=false;self.selected=None;None},
-            NativeReply::Waiting=>None,
+            NativeReply::Waiting|NativeReply::MobileUpload=>None,
         }
     }
 }
 pub(super) struct State{
-    pub options:Options,pub result:Rc<RefCell<Outcome>>,name:HWND,filter:HWND,accept:HWND,cancel:HWND,use_native:HWND,edited:bool,submission:Submission,
-    time_to_show:Option<Box<dyn Fn()->Option<Duration>>>,
+    pub options:Options,pub result:Rc<RefCell<Outcome>>,name:HWND,filter:HWND,accept:HWND,cancel:HWND,original:HWND,edited:bool,submission:Submission,
 }
 impl State{
-    pub fn new(options:Options,result:Rc<RefCell<Outcome>>)->Self{let edited=!options.initial_name.is_empty();Self{options,result,name:HWND::default(),filter:HWND::default(),accept:HWND::default(),cancel:HWND::default(),use_native:HWND::default(),edited,submission:Submission::default(),time_to_show:None}}
+    pub fn new(options:Options,result:Rc<RefCell<Outcome>>)->Self{let edited=!options.initial_name.is_empty();Self{options,result,name:HWND::default(),filter:HWND::default(),accept:HWND::default(),cancel:HWND::default(),original:HWND::default(),edited,submission:Submission::default()}}
     pub fn pattern(&self)->&str{if self.options.kind.folders(){"*"}else{self.options.types.get(self.options.filter).map_or("*",|value|value.pattern.as_str())}}
-    fn controls(&self)->[HWND;5]{[self.name,self.filter,self.accept,self.cancel,self.use_native]}
-    pub fn authorize_show(&mut self,window:HWND)->bool{
-        let Some(time_to_show)=self.time_to_show.take()else{return false;};
-        let Some(remaining)=time_to_show()else{return false;};
-        let(show,permission)=mpsc::channel();
-        self.options.events.send(Event::Ready{token:self.options.token,window:window.0 as isize,use_native:self.options.use_native,show}).is_ok()
-            &&permission.recv_timeout(remaining).is_ok()&&time_to_show().is_some()
-    }
+    fn controls(&self)->[HWND;5]{[self.name,self.filter,self.accept,self.cancel,self.original]}
 }
 fn prepare_session(mut session:ExplorerSession,initial:&ShellLocation)->ExplorerSession{
     for tab in &mut session.tabs{tab.locked=false;if let Some(view)=&mut tab.view{view.selected.clear();view.focused=None;}}
@@ -77,14 +68,12 @@ fn prepare_session(mut session:ExplorerSession,initial:&ShellLocation)->Explorer
     else{let id=session.take_id();session.tabs.push(ExplorerTab::new(id,initial.clone()));session.active_tab=session.tabs.len()-1;}
     session
 }
-pub(crate) fn run(session:ExplorerSession,profile:PathBuf,options:Options,time_to_show:impl Fn()->Option<Duration>+'static)->Result<Outcome>{
-    if time_to_show().is_none(){return Ok(Outcome::Cancelled);}
+pub(crate) fn run(session:ExplorerSession,profile:PathBuf,options:Options)->Result<Outcome>{
     let session=prepare_session(session,&options.initial);
     let result=Rc::new(RefCell::new(Outcome::Cancelled));
     unsafe{OleInitialize(None)}?;
     struct Apartment;impl Drop for Apartment{fn drop(&mut self){zsdesk_windows::flyout::release_thread_resources();unsafe{OleUninitialize();}}}let _apartment=Apartment;
-    let mut picker=State::new(options,result.clone());picker.time_to_show=Some(Box::new(time_to_show));
-    unsafe{run_window(session,profile,None,true,true,None,Some(picker))}?;
+    unsafe{run_window(session,profile,None,true,true,None,Some(State::new(options,result.clone())))}?;
     let outcome=result.borrow().clone();Ok(outcome)
 }
 impl WindowState{
@@ -98,16 +87,17 @@ impl WindowState{
         if picker.options.events.send(Event::Submit{token:picker.options.token,outcome}).is_err(){
             picker.submission.confirmed=true;*picker.result.borrow_mut()=Outcome::Cancelled;post(self.hwnd,WM_CLOSE,0,0);return;
         }
-        unsafe{let _=EnableWindow(picker.accept,false);}
-        if !picker.use_native.0.is_null(){unsafe{let _=EnableWindow(picker.use_native,false);}}
+        unsafe{let _=EnableWindow(picker.accept,false);let _=EnableWindow(picker.original,false);}
         self.show_message(zsdesk_core::i18n::text("正在等待原程序确认选择…").into());
     }
     pub(super) fn picker_native_reply(&mut self,token:u64,code:isize){
-        let reply=match code{1=>NativeReply::Accepted,2=>NativeReply::Cancelled,3=>NativeReply::Rejected,4=>NativeReply::Waiting,5=>NativeReply::Fallback,_=>return};
+        let reply=match code{1=>NativeReply::Accepted,2=>NativeReply::Cancelled,3=>NativeReply::Rejected,4=>NativeReply::Waiting,5=>NativeReply::Fallback,6=>NativeReply::MobileUpload,_=>return};
         let Some(picker)=self.picker.as_mut().filter(|picker|picker.options.token==token)else{return;};
+        if matches!(reply,NativeReply::MobileUpload){
+            unsafe{let _=ShowWindow(picker.original,SW_SHOWNA);}return;
+        }
         if let Some(outcome)=picker.submission.reply(reply){*picker.result.borrow_mut()=outcome;post(self.hwnd,WM_CLOSE,0,0);return;}
-        unsafe{let _=EnableWindow(picker.accept,!picker.submission.waiting);}
-        if !picker.use_native.0.is_null(){unsafe{let _=EnableWindow(picker.use_native,!picker.submission.waiting);}}
+        unsafe{let _=EnableWindow(picker.accept,!picker.submission.waiting);let _=EnableWindow(picker.original,!picker.submission.waiting);}
         self.show_message(match reply{NativeReply::Rejected=>zsdesk_core::i18n::text("原程序未接受选择，请检查后重试"),_=>zsdesk_core::i18n::text("原程序尚未完成选择，可取消后重新打开")}.into());
     }
     pub(super) fn picker_height(&self)->i32{if self.picker.is_some(){self.s(FOOTER_H)}else{0}}
@@ -119,9 +109,7 @@ impl WindowState{
             picker.filter=child(self.hwnd,"COMBOBOX","",FILTER,(CBS_DROPDOWNLIST|WS_VSCROLL.0 as i32)as u32,!picker.options.kind.folders())?;
             picker.accept=child(self.hwnd,"BUTTON",picker.options.kind.title(),ACCEPT,BS_DEFPUSHBUTTON as u32,true)?;
             picker.cancel=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("取消"),CANCEL,BS_PUSHBUTTON as u32,true)?;
-            if picker.options.use_native{
-                picker.use_native=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("其他上传方式…"),USE_NATIVE,BS_PUSHBUTTON as u32,true)?;
-            }
+            picker.original=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("其他上传方式…"),USE_ORIGINAL,BS_PUSHBUTTON as u32,false)?;
             for value in &picker.options.types{SendMessageW(picker.filter,CB_ADDSTRING,Some(WPARAM(0)),Some(LPARAM(wide(&value.label).as_ptr()as isize)));}
             SendMessageW(picker.filter,CB_SETCURSEL,Some(WPARAM(picker.options.filter)),Some(LPARAM(0)));
         }Ok(())
@@ -135,9 +123,7 @@ impl WindowState{
             move_control(picker.filter,LayoutRect::new(width-filter-pad,top+self.s(8),filter,self.s(240)));
             move_control(picker.accept,LayoutRect::new(width-pad-button*2-gap,top+self.s(42),button,control));
             move_control(picker.cancel,LayoutRect::new(width-pad-button,top+self.s(42),button,control));
-            if !picker.use_native.0.is_null(){
-                move_control(picker.use_native,LayoutRect::new(pad,top+self.s(42),self.s(144),control));
-            }
+            move_control(picker.original,LayoutRect::new(pad,top+self.s(42),self.s(140),control));
             // Moving a child never changes WS_VISIBLE. Keep the footer usable
             // after creation, resize, theme changes and navigation.
             for window in [picker.name,picker.accept,picker.cancel]{let _=ShowWindow(window,SW_SHOWNA);}
@@ -161,14 +147,14 @@ impl WindowState{
     pub(super) fn picker_command(&mut self,id:usize,code:u32)->bool{
         if self.picker.is_none(){return false;}
         match id{
-            #[cfg(test)]
-            TEST_ACCEPT_EDIT=>{self.picker.as_mut().unwrap().edited=true;self.picker_accept();true},
             ACCEPT=>{self.picker_accept();true},CANCEL=>{post(self.hwnd,WM_CLOSE,0,0);true},
-            USE_NATIVE=>{
-                if let Some(picker)=self.picker.as_mut().filter(|picker|picker.options.use_native&&!picker.submission.waiting&&!picker.submission.confirmed){
-                    if picker.options.events.send(Event::UseNative{token:picker.options.token}).is_ok(){
-                        picker.submission.waiting=true;
-                        unsafe{let _=EnableWindow(picker.use_native,false);let _=EnableWindow(picker.accept,false);}
+            USE_ORIGINAL=>{
+                if let Some(p)=self.picker.as_mut(){
+                    if !p.submission.waiting && unsafe{IsWindowVisible(p.original)}.as_bool(){
+                        if p.options.events.send(Event::UseOriginal{token:p.options.token}).is_ok(){
+                            p.submission.waiting=true;
+                            unsafe{let _=EnableWindow(p.original,false);let _=EnableWindow(p.accept,false);}
+                        }
                     }
                 }
                 true
@@ -219,13 +205,16 @@ pub(crate) fn validate_paths(paths:&[PathBuf],multiple:bool,kind:SelectionKind)-
 }
 pub(super) fn pre_translate(slot:&Slot,message:&MSG)->bool{
     if message.message!=WM_KEYDOWN{return false;}
+    if message.wParam.0 == VK_G.0 as usize && unsafe {GetKeyState(VK_CONTROL.0 as i32)}<0
+        && unsafe {GetKeyState(VK_SHIFT.0 as i32)}>=0 && unsafe{GetKeyState(VK_MENU.0 as i32)}>=0 {
+        let owner=slot.try_borrow().ok().and_then(|s|s.as_ref().filter(|s|s.picker.is_some()).map(|s|s.hwnd));
+        if let Some(owner)=owner{post(owner,WM_ACTION,super::ACTION_PICKER_JUMP,0);return true;}
+    }
     let Ok(slot)=slot.try_borrow()else{return false;};let Some(state)=slot.as_ref()else{return false;};let Some(picker)=&state.picker else{return false;};
     if message.wParam.0==VK_RETURN.0 as usize&&message.hwnd==picker.name{post(state.hwnd,WM_COMMAND,ACCEPT,0);return true;}
-    if message.wParam.0==VK_RETURN.0 as usize{
-        if let Some(id)=[(picker.accept,ACCEPT),(picker.cancel,CANCEL),(picker.use_native,USE_NATIVE)].into_iter()
-            .find_map(|(window,id)|(!window.0.is_null()&&message.hwnd==window).then_some(id)){
-            post(state.hwnd,WM_COMMAND,id,0);return true;
-        }
+    if message.wParam.0==VK_RETURN.0 as usize&&[picker.accept,picker.cancel,picker.original].contains(&message.hwnd){
+        let command=if message.hwnd==picker.original{USE_ORIGINAL}else if message.hwnd==picker.cancel{CANCEL}else{ACCEPT};
+        post(state.hwnd,WM_COMMAND,command,0);return true;
     }
     if message.wParam.0==VK_TAB.0 as usize&&picker.controls().contains(&message.hwnd){return unsafe{IsDialogMessageW(state.hwnd,message)}.as_bool();}
     if message.wParam.0==VK_ESCAPE.0 as usize&&!state.address_editing{post(state.hwnd,WM_CLOSE,0,0);return true;}false

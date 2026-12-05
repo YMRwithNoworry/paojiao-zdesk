@@ -335,6 +335,8 @@ pub struct DesktopHost {
     pub fences: Vec<FenceWin>,
     cut_paths: HashSet<String>,
     desktop_entries: Vec<ShellEntry>,
+    inventory:super::inventory::Queue,
+    desktop_inventory:super::inventory::Queue,
     #[cfg(test)] pub(super) desktop_test_entries:Option<Vec<ShellEntry>>,
     pub gfx: Gfx,
     icons: HashMap<IconKey, IconSlot>,
@@ -386,7 +388,7 @@ impl DesktopHost {
         let taskbar_created = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
         let plugin_dir = explorer_config.parent().unwrap_or_else(|| Path::new(".")).join("plugins");
         let plugins = zsdesk_plugin::PluginManager::load(&plugin_dir);
-        let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), #[cfg(test)]desktop_test_entries:None,gfx,
+        let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), inventory:Default::default(), desktop_inventory:Default::default(), #[cfg(test)]desktop_test_entries:None,gfx,
             cut_paths:HashSet::new(),icons: HashMap::new(), icon_clock: 0,icon_batches:0,icon_repaint_requests:0, next_icon_request: 1, icon_content_active: false, shutting_down: false, desktop_anchor: None, desktop_exposed:false,
             loader, desktop_notify: None, guard: None, pending: Vec::new(), known: HashSet::new(),desktop_snapshot_initialized:false, menu_input_started:None,plugins,
             modal_holds:HashMap::new(),pending_menu:None,incoming_drag:None,drag_geometry:Vec::new(),drag_anchor:None,last_drop:None,last_drop_route:None,
@@ -425,6 +427,8 @@ impl DesktopHost {
     pub fn shutdown(&mut self) {
         if self.shutting_down { return; }
         self.shutting_down = true;
+        self.inventory=Default::default();
+        self.desktop_inventory=Default::default();
         self.loader.shutdown();
         self.icons.clear();
         self.gfx.release_device_resources();
@@ -532,7 +536,7 @@ impl DesktopHost {
         self.register_desktop_notify();
         self.refresh_desktop();
         self.sync_windows();
-        for id in self.config.fences.iter().filter(|f| !f.is_desktop()).map(|f| f.id).collect::<Vec<_>>() { self.refresh_folder(id); }
+        for id in self.config.fences.iter().filter(|f| !f.is_desktop()).map(|f| f.id).collect::<Vec<_>>() { self.queue_inventory(Some(id)); }
         self.render_all();
     }
 
@@ -657,7 +661,7 @@ impl DesktopHost {
                 f.browse = None;
             }
             self.save_now();
-            self.refresh_folder(id);
+            self.load_folder_contents(id);
             self.render(id);
             return;
         }
@@ -682,7 +686,7 @@ impl DesktopHost {
         self.config.fences.push(fence);
         self.save_now();
         self.sync_windows();
-        self.refresh_folder(id);
+        self.load_folder_contents(id);
         self.render(id);
     }
 
@@ -709,8 +713,8 @@ impl DesktopHost {
         self.config.settings.hidden = false;
         for f in &self.fences {
             if self.config.fence(f.id).is_some_and(Fence::is_hidden_tab) { continue; }
-            let _ = unsafe { ShowWindow(f.hwnd, SW_SHOWNOACTIVATE) };
-            if f.peek { unsafe { SetTimer(Some(f.hwnd), TIMER_PEEK, 250, None); } }
+            super::show_in_place(f.hwnd);
+            if f.peek || f.raised_on_expand { unsafe { SetTimer(Some(f.hwnd), TIMER_PEEK, 250, None); } }
         }
         self.schedule_save();
         self.render_all();
@@ -718,12 +722,12 @@ impl DesktopHost {
 
     pub fn toggle_hidden(&mut self) {
         self.config.settings.hidden = !self.config.settings.hidden;
-        let show = if self.config.settings.hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
+        let hidden=self.config.settings.hidden;
         for f in &self.fences {
             if f.standalone { continue; }
             if !self.config.settings.hidden && self.config.fence(f.id).is_some_and(Fence::is_hidden_tab) { continue; }
-            let _ = unsafe { ShowWindow(f.hwnd, show) };
-            if !self.config.settings.hidden && f.peek { unsafe { SetTimer(Some(f.hwnd), TIMER_PEEK, 250, None); } }
+            if hidden {let _=unsafe {ShowWindow(f.hwnd,SW_HIDE)};} else {super::show_in_place(f.hwnd);}
+            if !self.config.settings.hidden && (f.peek || f.raised_on_expand) { unsafe { SetTimer(Some(f.hwnd), TIMER_PEEK, 250, None); } }
         }
         if self.config.settings.hidden { self.release_hidden_graphics(); }
         self.render_all();
@@ -733,7 +737,7 @@ impl DesktopHost {
     fn flash(&mut self, id: u64) {
         if self.config.fence(id).is_some_and(Fence::is_hidden_tab) { self.switch_tab(id); }
         if let Some(f) = self.fences.iter().find(|f| f.id == id) {
-            let _ = unsafe { ShowWindow(f.hwnd, SW_SHOWNOACTIVATE) };
+            super::show_in_place(f.hwnd);
             let _ = unsafe { SetForegroundWindow(f.hwnd) };
         }
     }
@@ -763,7 +767,7 @@ impl DesktopHost {
         for i in 0..self.config.fences.len() {
             let id = self.config.fences[i].id;
             if self.config.fences[i].is_desktop() { continue; }
-            if self.fences.iter().find(|w| w.id == id).is_some_and(|w| w.entries.is_empty() && w.notify.is_none()) { self.refresh_folder(id); }
+            if self.fences.iter().find(|w| w.id == id).is_some_and(|w| w.entries.is_empty() && w.notify.is_none()) && !self.inventory.contains(Some(id)) { self.queue_inventory(Some(id)); }
         }
         self.apply_visibility();
     }
@@ -771,23 +775,26 @@ impl DesktopHost {
     /// Shows each group's active tab at the group position and hides the others.
     fn apply_visibility(&mut self) {
         for i in 0..self.fences.len() {
-            if self.config.settings.hidden && !self.fences[i].standalone { continue; }
+            let enabled=!self.config.settings.hidden || self.fences[i].standalone;
             let id = self.fences[i].id;
             let Some(fence) = self.config.fence(id).cloned() else { continue };
             let hwnd = self.fences[i].hwnd;
             let shown = unsafe { IsWindowVisible(hwnd) }.as_bool();
-            if !fence.is_hidden_tab() && !shown {
+            let visible=enabled && !fence.is_hidden_tab();
+            if visible && !shown {
                 self.fences[i].peek = false;
+                self.fences[i].raised_on_expand = false;
                 let (r,up)=screen_frame(&fence.placement,fence.collapsed,self.fences[i].standalone);self.fences[i].title_bottom=up;
                 let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
                 self.fences[i].dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
                 self.render(id);
-                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-            } else if fence.is_hidden_tab() && shown {
+                super::show_in_place(hwnd);
+            } else if !visible && shown {
                 let win = &mut self.fences[i];
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_PEEK) };
                 win.peek = false;
+                win.raised_on_expand = false;
                 win.surface = None;
                 win.hover = FenceHit::None;
             }
@@ -852,7 +859,7 @@ impl DesktopHost {
         if !self.config.settings.hidden {
             // Paint before showing so the swap does not flash.
             self.render(to);
-            let _ = unsafe { ShowWindow(new, SW_SHOWNOACTIVATE) };
+            super::show_in_place(new);
         }
         let _ = unsafe { ShowWindow(old, SW_HIDE) };
         let _ = unsafe { KillTimer(Some(old), TIMER_PEEK) };
@@ -887,7 +894,7 @@ impl DesktopHost {
         let id = self.config.take_id();
         self.config.add_tab(to, Fence::new(id, zsdesk_core::model::explorer::path_title(&path), FenceSource::Folder { root: path }, Placement::default()));
         self.after_new_tab(previous, id);
-        self.refresh_folder(id);
+        self.load_folder_contents(id);
         self.render(id);
     }
 
@@ -932,6 +939,7 @@ impl DesktopHost {
             let (r,up)=screen_frame(&fence.placement,fence.collapsed,false);self.fences[i].title_bottom=up;
             let hwnd = self.fences[i].hwnd;
             self.fences[i].peek = false;
+                self.fences[i].raised_on_expand = false;
             let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
             if let Some(target) = target_hwnd { super::set_z(hwnd, target); }
         }
@@ -1012,7 +1020,7 @@ impl DesktopHost {
             if let Some(index)=self.win_index(id) {let mut failed=self.fences.remove(index);failed.drop=None;failed.notify=None;}
             let _=unsafe{DestroyWindow(hwnd)};return Err(zsdesk_core::i18n::text("桌面图标绘制资源不足").into());
         }
-        if (!self.config.settings.hidden || self.config.is_released(id)) && !fence_hidden_tab(&self.config, id) { let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) }; }
+        if (!self.config.settings.hidden || self.config.is_released(id)) && !fence_hidden_tab(&self.config, id) { super::show_in_place(hwnd); }
         Ok(())
     }
 
@@ -1048,7 +1056,26 @@ impl DesktopHost {
             after = unsafe { GetWindow(after, GW_HWNDPREV) }.unwrap_or_default();
         }
         let after = if after.0.is_null() { HWND_TOP } else { after };
-        for fence in &self.fences { super::set_z(fence.hwnd, after); }
+        for fence in self.fences.iter().filter(|f| !f.peek && !f.raised_on_expand) { super::set_z(fence.hwnd, after); }
+    }
+
+    // Promote an expanded fence only among desktop surfaces. A partially
+    // exposed desktop can receive hover input behind a normal application.
+    fn front_of_fences(&self, hwnd:HWND) {
+        let mut window=unsafe{GetTopWindow(None)}.unwrap_or_default();
+        let mut previous=HWND_TOP;
+        let mut seen=HashSet::new();
+        while !window.is_invalid() && seen.insert(window.0 as usize) {
+            if self.fences.iter().any(|f|f.hwnd==window) {
+                if window!=hwnd {
+                    let after=if previous!=HWND_TOP && unsafe{GetWindowLongPtrW(previous,GWL_EXSTYLE)} as u32 & WS_EX_TOPMOST.0!=0 {HWND_TOP}else{previous};
+                    super::set_z(hwnd,after);
+                }
+                break;
+            }
+            previous=window;
+            window=unsafe{GetWindow(window,GW_HWNDNEXT)}.unwrap_or_default();
+        }
     }
 
     pub fn lower_all(&mut self, foreground: HWND) {
@@ -1116,7 +1143,15 @@ impl DesktopHost {
         }
         if after.is_none(){if let Some(anchor)=anchor{self.place_above_desktop(anchor.hwnd);return;}}
         let after=after.unwrap_or(HWND_BOTTOM);
-        for fence in &self.fences { super::set_z(fence.hwnd, after); }
+        // Expanded fences can stay in front of their siblings but must follow
+        // the application band as soon as another window is restored.
+        let mut predecessor=after;
+        for raised in [true,false] {
+            for fence in self.fences.iter().rev().filter(|f|(f.peek||f.raised_on_expand)==raised){
+                super::set_z(fence.hwnd,predecessor);
+                predecessor=fence.hwnd;
+            }
+        }
     }
 
     /// Owner activation and popup menus can reorder Progman's owned windows
@@ -1204,11 +1239,22 @@ impl DesktopHost {
         });
         self.fences[index] = win;
         self.prune_icon_cache();
+        if presented {unsafe {SetTimer(Some(self.hwnd),super::protocol::HostTimer::PaintIdle as usize,zsdesk_windows::gfx::PAINT_IDLE_MS,None);}}
         presented
     }
 
+    pub(super) fn release_idle_graphics(&mut self) {
+        // UpdateLayeredWindow copies each completed frame; the compositor keeps
+        // it visible after these application-owned staging surfaces are released.
+        for window in &mut self.fences {window.surface=None;}
+        for slot in self.icons.values_mut(){slot.bitmap=None;}
+        self.gfx.release_device_resources();
+        zsdesk_windows::gfx::reclaim_unused_heap_pages();
+    }
+
     pub fn icons_ready(&mut self) {
-        let ready = self.loader.take_ready();
+        let (ready,more)=self.loader.take_batch(8);
+        if more {unsafe{SetTimer(Some(self.hwnd),TIMER_ICONS,16,None);}}
         let mut changed=HashSet::new();
         if !ready.is_empty(){self.icon_batches=self.icon_batches.wrapping_add(1);}
         for result in ready {
@@ -1350,19 +1396,10 @@ impl DesktopHost {
     }
 
     fn refresh_desktop_entries(&mut self) {
+        self.desktop_inventory.invalidate(None);
         #[cfg(test)]{self.desktop_entries=self.desktop_test_entries.clone().unwrap_or_else(desktop::enumerate_desktop);}
         #[cfg(not(test))]{self.desktop_entries = desktop::enumerate_desktop();}
-        let mut known: HashSet<String> = self.desktop_entries.iter().map(|e| e.key.to_lowercase()).collect();
-        for key in self.config.restorable_desktop_members() {
-            if known.contains(&key.to_lowercase()) { continue; }
-            if let Some(entry) = desktop::entry_from_parsing_name(key) {
-                if let Some(existing) = self.desktop_entries.iter_mut().find(|e| e.pidl == entry.pidl) {
-                    known.remove(&existing.key.to_lowercase());
-                    existing.key = key.clone();
-                    known.insert(key.to_lowercase());
-                } else if known.insert(entry.key.to_lowercase()) { self.desktop_entries.push(entry); }
-            }
-        }
+        super::inventory::restore_members(&mut self.desktop_entries,self.config.restorable_desktop_members());
     }
 
     /// Re-reads desktop items and distributes them into desktop fences.
@@ -1548,14 +1585,78 @@ impl DesktopHost {
         self.repair_layer();Ok(planned.len())
     }
 
+    fn load_folder_contents(&mut self,id:u64){
+        let Some(path)=self.config.fence(id).and_then(|f|f.folder()).cloned()else{return;};
+        let Some(index)=self.win_index(id)else{return;};
+        let window=&mut self.fences[index];
+        // A different directory must never inherit an actionable row from the old path.
+        if window.notify_path.as_ref()!=Some(&path){
+            window.advance_operation_epoch();
+            window.notify=None;
+            window.notify_path=None;
+            window.entries.clear();
+            window.selection.clear();
+            window.focus=None;window.anchor=None;window.scroll=0;
+            window.message=Some(zsdesk_core::i18n::text("正在读取文件夹…").into());
+            self.render(id);
+        }
+        self.queue_inventory(Some(id));
+    }
+
+    pub(super) fn queue_inventory(&mut self,id:Option<u64>){
+        use super::inventory::Source;
+        let source=match id{
+            None=>Source::Desktop(self.config.restorable_desktop_members().cloned().collect()),
+            Some(id)=>{
+                let Some(path)=self.config.fence(id).and_then(|f|f.folder()).cloned()else{return;};
+                Source::Folder(id,path)
+            }
+        };
+        let idle=self.inventory.idle()&&self.desktop_inventory.idle();
+        if id.is_none(){self.desktop_inventory.request(source);}else{self.inventory.request(source);}
+        if idle{unsafe{SetTimer(Some(self.hwnd),super::protocol::HostTimer::Inventory as usize,30,None);}}
+    }
+
+    pub(super) fn poll_inventory(&mut self){
+        use super::inventory::Source;
+        for (source,result) in [self.desktop_inventory.poll(),self.inventory.poll()].into_iter().flatten(){
+            match source {
+                Source::Desktop(_) => if let Ok(entries)=result{
+                    // Ignore duplicate change notifications without rebuilding every visible fence.
+                    if self.desktop_entries!=entries{
+                        self.desktop_entries=entries;
+                        self.redistribute_desktop_entries();
+                    }
+                },
+                Source::Folder(id,path)=>if self.config.fence(id).and_then(|f|f.folder())==Some(&path){
+                    self.apply_folder_inventory(id,path,result);
+                }
+            }
+        }
+        if self.inventory.idle() && self.desktop_inventory.idle(){let _=unsafe{KillTimer(Some(self.hwnd),super::protocol::HostTimer::Inventory as usize)};}
+    }
+
     pub fn refresh_folder(&mut self, id: u64) {
-        let Some(fence) = self.config.fence(id).cloned() else { return };
-        let Some(path) = fence.folder().cloned() else { return };
-        let Some(index) = self.win_index(id) else { return };
-        let result = desktop::enumerate_folder(&path);
+        self.inventory.invalidate(Some(id));
+        let Some(path)=self.config.fence(id).and_then(|f|f.folder()).cloned()else{return;};
+        let result=desktop::enumerate_folder(&path).map_err(|_|());
+        self.apply_folder_inventory(id,path,result);
+    }
+
+    fn apply_folder_inventory(&mut self,id:u64,path:PathBuf,result:Result<Vec<ShellEntry>,()>){
+        let Some(fence)=self.config.fence(id).cloned()else{return;};
+        let Some(index)=self.win_index(id)else{return;};
         let win = &mut self.fences[index];
         let path_changed = win.notify_path.as_ref() != Some(&path);
         if path_changed{win.advance_operation_epoch();}
+        // A Shell notification can arrive while a provider is replacing its
+        // directory listing. Keep the last complete snapshot through one retry.
+        if result.is_err() && !path_changed && !win.entries.is_empty() && !win.retry_folder_refresh {
+            win.retry_folder_refresh=true;
+            unsafe{SetTimer(Some(win.hwnd),TIMER_FOLDER,200,None);}
+            return;
+        }
+        win.retry_folder_refresh=false;
         let focused_key = win.focus.and_then(|i| win.entries.get(i)).map(|e| e.key.clone());
         let anchor_key = win.anchor.and_then(|i| win.entries.get(i)).map(|e| e.key.clone());
         let (entries, message) = match result {
@@ -1577,7 +1678,8 @@ impl DesktopHost {
             win.anchor = anchor_key.and_then(|key| win.entries.iter().position(|e| e.key == key));
             win.clamp_scroll(&fence);
         }
-        if path_changed || win.notify.is_none() {
+        let subscribing=path_changed || win.notify.is_none();
+        if subscribing {
             win.notify = pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(path.clone()))
                 .and_then(|p| ChangeNotify::register(win.hwnd, WM_FOLDER_CHANGED, &[p], false));
             win.notify_path = Some(path);
@@ -1588,7 +1690,10 @@ impl DesktopHost {
             geometry.cells.visible(geometry.content).any(|(i, cell)| cell.cell.bottom() >= geometry.content.y && cell.cell.y <= geometry.content.bottom()
                 && win.entries.get(i).is_some_and(|e| !self.icons.contains_key(&(e.key.clone(), px))))
         } else { false };
+        let catch_up=subscribing && win.notify.is_some();
         if changed || missing_visible_icon { self.render(id); }
+        // Catch changes between the initial enumeration and subscription.
+        if catch_up {self.queue_inventory(Some(id));}
     }
 
     pub fn rename_notified(&mut self, old: &str, new: &str) {
@@ -1781,6 +1886,7 @@ impl DesktopHost {
         win.peek=open;win.title_bottom=up;
         let hwnd=win.hwnd;
         let _=unsafe{SetWindowPos(hwnd,None,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE)};
+        if open { self.front_of_fences(hwnd); } else { self.repair_layer(); }
         // Poll instead of WM_MOUSELEAVE so menus and drags keep the fence open.
         if open { unsafe { SetTimer(Some(hwnd), TIMER_PEEK, 250, None); } } else { let _ = unsafe { KillTimer(Some(hwnd), TIMER_PEEK) }; }
         self.render(id);
@@ -1790,7 +1896,7 @@ impl DesktopHost {
     pub fn peek_check(&mut self, id: u64) {
         let Some(index) = self.win_index(id) else { return };
         let win = &self.fences[index];
-        if !win.peek { let _ = unsafe { KillTimer(Some(win.hwnd), TIMER_PEEK) }; return; }
+        if !win.peek && !win.raised_on_expand { let _ = unsafe { KillTimer(Some(win.hwnd), TIMER_PEEK) }; return; }
         if self.interaction_holds_open(id)||win.interaction.is_some() || win.rename.is_some() || win.drop_hover.is_some()||win.notice.as_ref().is_some_and(|(_,until)|Instant::now()<*until) { return; }
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&mut cursor) }.is_err(){return;}
@@ -1803,10 +1909,15 @@ impl DesktopHost {
     }
     fn peek_check_observed(&mut self,id:u64,cursor:POINT,menu_open:bool){
         let Some(index)=self.win_index(id)else{return;};let win=&self.fences[index];
-        if !win.peek||self.interaction_holds_open(id)||win.interaction.is_some()||win.rename.is_some()||win.drop_hover.is_some()
+        if (!win.peek && !win.raised_on_expand)||self.interaction_holds_open(id)||win.interaction.is_some()||win.rename.is_some()||win.drop_hover.is_some()
             ||win.notice.as_ref().is_some_and(|(_,until)|Instant::now()<*until){return;}
         let r=win.window_rect();let inside=cursor.x>=r.left&&cursor.x<r.right&&cursor.y>=r.top&&cursor.y<r.bottom;
-        if (!inside||!self.config.settings.hover_expand)&&!menu_open{self.peek(id,false);}
+        if !menu_open && win.raised_on_expand && !inside {
+            self.fences[index].raised_on_expand=false;
+            self.repair_layer();
+        } else if !menu_open && win.peek && (!inside||!self.config.settings.hover_expand) {
+            self.peek(id,false);
+        }
     }
     pub(super) fn begin_modal(&mut self,id:u64){*self.modal_holds.entry(id).or_default()+=1;}
     pub(super) fn end_modal(&mut self,id:u64){if let Some(count)=self.modal_holds.get_mut(&id){*count=count.saturating_sub(1);if *count==0{self.modal_holds.remove(&id);}}}
@@ -1894,7 +2005,6 @@ impl DesktopHost {
             FenceHit::Item(i) => {
                 if double { return After::Open { fence: id, index: i, explorer: ctrl }; }
                 let key = win.entries[i].key.clone();
-                let deselect_on_release = !ctrl && !shift && win.toggles_on_plain_click(&key);
                 if shift {
                     let anchor = win.anchor.unwrap_or(i);
                     let (a, b) = (anchor.min(i), anchor.max(i));
@@ -1908,7 +2018,7 @@ impl DesktopHost {
                     win.anchor = Some(i);
                 }
                 win.focus = Some(i);
-                win.interaction = Some(Interaction::Press { key:win.entries[i].key.clone(), cursor: point, deselect_on_release });
+                win.interaction = Some(Interaction::Press { key:win.entries[i].key.clone(), cursor: point });
                 unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(win.hwnd); }
             }
             FenceHit::Empty => {
@@ -1958,17 +2068,10 @@ impl DesktopHost {
                 }
                 self.schedule_save();
             }
-            Some(Interaction::Press { key, deselect_on_release, .. }) => {
+            Some(Interaction::Press { key, .. }) => {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                if !ctrl && !shift && win.entries.iter().any(|entry|entry.key==key) {
-                    if deselect_on_release && self.config.fence(id).is_some_and(|f| {
-                        matches!(win.geometry(f).hit(point.x,point.y,win.dpi,f.locked,win.collapsed(f)),FenceHit::Item(i)
-                            if win.entries.get(i).is_some_and(|entry|entry.key==key))
-                    }) {
-                        win.change_selection(SelectionChange::Clear);
-                    } else { win.selection = HashSet::from([key]); }
-                }
+                if !ctrl && !shift { win.finish_plain_click(key); }
             }
             _ => {}
         }
@@ -2115,7 +2218,7 @@ impl DesktopHost {
             VK_RETURN => if let Some(f) = selected_focus_index(win) { return After::Open { fence: id, index: f, explorer: ctrl }; },
             VK_DELETE => return After::Verb { fence: id, verb: "delete", background: false },
             VK_F2 => if let Some(f) = selected_focus_index(win) { let key = win.entries[f].key.clone(); self.begin_rename(id, RenameTarget::Item(key)); },
-            VK_F5 => if fence.is_desktop() { self.refresh_desktop(); } else { self.refresh_folder(id); },
+            VK_F5 => self.queue_inventory((!fence.is_desktop()).then_some(id)),
             VK_ESCAPE => { win.change_selection(SelectionChange::Clear); self.render(id); }
             VK_BACK => if fence.browse.is_some() { self.browse_up(id); },
             _ if ctrl && !alt && k == VK_A => { win.change_selection(if shift { SelectionChange::Invert } else { SelectionChange::All }); self.render(id); }
@@ -2169,6 +2272,14 @@ impl DesktopHost {
             let (rect,up)=screen_frame(&placement,collapsed,false);self.fences[index].title_bottom=up;
             let _=unsafe{SetWindowPos(self.fences[index].hwnd,None,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE)};
         }
+        if let Some(index) = self.win_index(id) {
+            self.fences[index].raised_on_expand = !collapsed;
+            let hwnd=self.fences[index].hwnd;
+            if collapsed { self.repair_layer(); } else {
+                self.front_of_fences(hwnd);
+                unsafe { SetTimer(Some(hwnd), TIMER_PEEK, 250, None); }
+            }
+        }
         self.schedule_save();
         self.render(id);
     }
@@ -2181,7 +2292,7 @@ impl DesktopHost {
             fence.browse = parent.filter(|p| p.starts_with(&root) && p != &root);
             if let Some(index) = self.win_index(id) { self.fences[index].scroll = 0; self.fences[index].selection.clear(); }
             self.schedule_save();
-            self.refresh_folder(id);
+            self.load_folder_contents(id);
         }
     }
 
@@ -2190,7 +2301,7 @@ impl DesktopHost {
         fence.browse = Some(path);
         if let Some(index) = self.win_index(id) { self.fences[index].scroll = 0; self.fences[index].selection.clear(); self.fences[index].focus = None; }
         self.schedule_save();
-        self.refresh_folder(id);
+        self.load_folder_contents(id);
     }
 
     // ---- rename --------------------------------------------------------------
@@ -2433,7 +2544,7 @@ impl DesktopHost {
             "collapse" => self.toggle_collapse(fid),
             "open-explorer" => if let Some(path) = self.config.fence(fid).and_then(|f| f.folder().cloned()) { self.open_in_explorer(&path); },
             "browse-up" => self.browse_up(fid),
-            "refresh" => self.refresh_folder(fid),
+            "refresh" => self.queue_inventory(self.config.fence(fid).filter(|f|!f.is_desktop()).map(|_|fid)),
             "organize" => if self.config.settings.organize { self.refresh_desktop(); self.show_all(); } else { self.organize(); },
             "restore" => self.restore_desktop(),
             "lock-all" => {
@@ -3163,12 +3274,24 @@ mod shortcut_tests {
         assert_eq!(p.monitor,"secondary");assert_eq!((p.x,p.y),(300,300));
     }
     #[test]
-    fn repeated_click_can_clear_a_single_fence_selection_without_changing_a_drag_group() {
+    fn plain_click_keeps_selected_identity_on_release_or_refresh() {
         let mut win=keyboard_selection();
-        win.selection=HashSet::from(["A".to_owned()]);
-        assert!(win.toggles_on_plain_click("A") && !win.toggles_on_plain_click("B"));
-        win.selection.insert("B".to_owned());
-        assert!(!win.toggles_on_plain_click("A"));
+        win.finish_plain_click("A".into());
+        win.finish_plain_click("A".into());
+        assert_eq!(selected_focus_index(&win),Some(0));
+        win.entries.reverse();
+        win.finish_plain_click("A".into());
+        assert_eq!(win.focus,Some(1));
+        assert_eq!(win.selection,HashSet::from(["A".to_owned()]));
+        win.finish_plain_click("B".into());
+        assert_eq!(win.selection,HashSet::from(["B".to_owned()]));
+        win.finish_plain_click("removed".into());
+        assert_eq!(win.selection,HashSet::from(["B".to_owned()]));
+    }
+    #[test]
+    fn clearing_fence_selection_clears_focus_and_anchor() {
+        let mut win=keyboard_selection();
+        win.selection=HashSet::from(["A".to_owned(),"B".to_owned()]);
         win.focus=Some(1); win.anchor=Some(0); win.change_selection(SelectionChange::Clear);
         assert!(win.selection.is_empty() && win.focus.is_none() && win.anchor.is_none());
     }

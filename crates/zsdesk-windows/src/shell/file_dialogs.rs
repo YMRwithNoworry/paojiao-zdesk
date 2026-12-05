@@ -43,7 +43,7 @@ pub(super) fn choose_application(owner: HWND, file: &Path) -> Result<()> {
     let info = OPENASINFO {
         pcszFile: PCWSTR(name.as_ptr()),
         pcszClass: PCWSTR::null(),
-        oaifInFlags: OAIF_EXEC,
+        oaifInFlags: OAIF_EXEC | windows::Win32::UI::Shell::OAIF_ALLOW_REGISTRATION,
     };
     unsafe { SHOpenWithDialog(Some(owner), &info) }
 }

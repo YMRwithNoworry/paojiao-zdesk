@@ -76,7 +76,7 @@ pub struct Edges { pub left: bool, pub top: bool, pub right: bool, pub bottom: b
 pub enum Interaction {
     Move { cursor: POINT, rect: RECT },
     Resize { edges: Edges, cursor: POINT, rect: RECT },
-    Press { key: String, cursor: POINT, deselect_on_release: bool },
+    Press { key: String, cursor: POINT },
     /// Rubber-band selection; `start` is in content coordinates (client y +
     /// scroll at the press), `current` in client coordinates.
     Rubber { start: POINT, current: POINT, base: HashSet<String> },
@@ -357,6 +357,7 @@ pub struct FenceWin {
     pub surface: Option<Surface>,
     pub notify: Option<ChangeNotify>,
     pub notify_path: Option<std::path::PathBuf>,
+    pub retry_folder_refresh: bool,
     pub drop: Option<zsdesk_windows::ole::DropRegistration>,
     /// Item under a drag (folder target) or `usize::MAX` for the whole fence.
     pub drop_hover: Option<usize>,
@@ -369,6 +370,8 @@ pub struct FenceWin {
     pub tracking: bool,
     /// A collapsed fence temporarily rolled down under the pointer.
     pub peek: bool,
+    /// Keep a manually expanded fence above ordinary windows during this interaction.
+    pub raised_on_expand: bool,
     pub title_bottom:bool,
     /// Explicitly collapsed under the pointer: no peek until it leaves.
     pub peek_blocked: bool,
@@ -393,8 +396,8 @@ impl FenceWin {
     }
     pub fn new(id: u64) -> Self {
         let mut value=Self { id, hwnd: HWND::default(), dpi: 96, entries: Vec::new(), selection: HashSet::new(), menu_highlight: None, anchor: None, focus: None,
-            hover: FenceHit::None, scroll: 0, zoom_remainder: 0, standalone: false, interaction: None, surface: None, notify: None, notify_path: None, drop: None,
-            drop_hover: None, rename: None, message: None,notice:None,cut_keys:HashSet::new(),pending_selection:None,operation_epoch:0, tracking: false, peek: false, title_bottom:false, peek_blocked: false,
+            hover: FenceHit::None, scroll: 0, zoom_remainder: 0, standalone: false, interaction: None, surface: None, notify: None, notify_path: None, retry_folder_refresh:false, drop: None,
+            drop_hover: None, rename: None, message: None,notice:None,cut_keys:HashSet::new(),pending_selection:None,operation_epoch:0, tracking: false, peek: false, raised_on_expand:false, title_bottom:false, peek_blocked: false,
             tabs: Vec::new(), ghost: false, merge_hover: None, drop_tab: None };
         value.advance_operation_epoch();value
     }
@@ -452,8 +455,12 @@ impl FenceWin {
         self.anchor = self.focus;
     }
 
-    pub(super) fn toggles_on_plain_click(&self,key:&str)->bool {
-        !self.standalone && self.selection.len()==1 && self.selection.contains(key)
+    pub(super) fn finish_plain_click(&mut self, key:String) {
+        if let Some(index)=self.entries.iter().position(|entry|entry.key==key){
+            self.selection=std::collections::HashSet::from([key]);
+            self.focus=Some(index);
+            self.anchor=Some(index);
+        }
     }
 
     pub(super) fn select_for_pointer_menu(&mut self, index:usize, desktop_multiselect:bool) -> (Option<u64>,bool) {

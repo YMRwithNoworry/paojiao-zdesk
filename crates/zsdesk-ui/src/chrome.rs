@@ -14,6 +14,7 @@ pub const COMMAND_H: i32 = 44;
 pub const BOOKMARK_H: i32 = 32;
 pub const STATUS_H: i32 = 26;
 pub const SPLITTER_W: i32 = 5;
+pub const TAB_ICON_DIP: i32 = 16;
 pub const TAB_MAX_W: i32 = 232;
 pub const TAB_MIN_W: i32 = 64;
 pub const MIN_TREE_W: i32 = 120;
@@ -36,16 +37,20 @@ pub fn scale(value: i32, dpi: u32) -> i32 {
 
 /// Command bar entries, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CommandId { New, NewFolder, Cut, Copy, Paste, Rename, Share, Delete, ExtractHere, Sort, View, More, PreviewPane, DetailsPane }
+pub enum CommandId { New, NewFolder, Cut, Copy, Paste, Rename, Share, Delete, ExtractHere, Sort, View, More, PreviewPane, DetailsPane,
+    /// Index into [`CommandBarPreferences::custom`].
+    Custom(u16) }
 
 impl CommandId {
-    pub const fn preference(self) -> CommandBarItem {
-        match self {
+    /// The built-in preference key; custom buttons have none.
+    pub const fn preference(self) -> Option<CommandBarItem> {
+        Some(match self {
+            Self::Custom(_) => return None,
             Self::ExtractHere => CommandBarItem::ExtractHere, Self::New => CommandBarItem::New, Self::NewFolder => CommandBarItem::NewFolder, Self::Cut => CommandBarItem::Cut, Self::Copy => CommandBarItem::Copy,
             Self::Paste => CommandBarItem::Paste, Self::Rename => CommandBarItem::Rename, Self::Share => CommandBarItem::Share,
             Self::Delete => CommandBarItem::Delete, Self::Sort => CommandBarItem::Sort, Self::View => CommandBarItem::View,
             Self::More => CommandBarItem::More, Self::PreviewPane => CommandBarItem::PreviewPane, Self::DetailsPane => CommandBarItem::DetailsPane,
-        }
+        })
     }
     /// Label shown next to the icon; icon-only buttons return `None`.
     pub fn label(self) -> Option<&'static str> {
@@ -60,6 +65,7 @@ impl CommandId {
             Self::Paste => "粘贴 (Ctrl+V)", Self::Rename => "重命名 (F2)", Self::Share => "共享",
             Self::Delete => "删除 (Del)", Self::Sort => "排序方式", Self::View => "布局和视图选项",
             Self::More => "查看更多", Self::PreviewPane => "预览窗格 (Alt+P)", Self::DetailsPane => "详细信息窗格 (Alt+Shift+P)",
+            Self::Custom(_) => "",
         })
     }
     pub const fn has_dropdown(self) -> bool { matches!(self, Self::New | Self::Sort | Self::View) }
@@ -100,11 +106,16 @@ pub struct ChromeInput<'a> {
     pub bookmarks_width: i32,
     /// Search is active; show the close action beside the fixed native edit.
     pub search_panel_open: bool,
+    pub quick_scope: bool,
+    pub search_apps: bool,
     pub command_bar: &'a CommandBarPreferences,
     /// Own status bar; the hosted Shell view normally draws the native one.
     pub status_bar: bool,
     /// Measured chip widths in pixels (icon + text + padding).
     pub bookmark_widths: &'a [i32],
+    /// Measured custom-button widths in pixels, one per custom command; a
+    /// missing entry is drawn as an icon-only button.
+    pub custom_command_widths: &'a [i32],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -112,7 +123,7 @@ pub struct TabSlot { pub index: usize, pub rect: Rect, pub close: Rect, pub show
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchPanelHit {
-    Category(u8), Scope, Sort, Previous, Next, Clear, Close, Submit, IndexSettings, Retry,
+    Category(u8), Scope, ToggleScope, Apps, Sort, Previous, Next, Clear, Close, Submit, IndexSettings, Retry,
 }
 
 /// Search action geometry shared by native edit placement and hit testing.
@@ -125,6 +136,8 @@ pub struct SearchPanelLayout {
     pub clear: Rect,
     pub close: Rect,
     pub scope: Rect,
+    pub scope_toggle: Rect,
+    pub apps: Rect,
     pub categories: Vec<Rect>,
     pub status: Rect,
     pub sort: Rect,
@@ -154,7 +167,7 @@ impl SearchPanelLayout {
         panel.submit = Rect::clamped(panel.query.right() - s(32), y + s(3), s(30), s(32));
         y += s(48);
         let mut cx = x;
-        for dip_width in [52, 68, 56, 56, 56, 56] {
+        for dip_width in [52, 68, 56, 56, 56, 56, 56] {
             let chip_width = s(dip_width).min(inner);
             if cx > x && cx + chip_width > right { cx = x; y += s(34); }
             panel.categories.push(Rect::clamped(cx, y, chip_width, s(28)));
@@ -183,7 +196,7 @@ impl SearchPanelLayout {
 
     fn translate_x(&mut self, dx: i32) {
         for rect in [&mut self.card, &mut self.title, &mut self.query, &mut self.submit,
-            &mut self.clear, &mut self.close, &mut self.scope, &mut self.status, &mut self.sort,
+            &mut self.clear, &mut self.close, &mut self.scope, &mut self.scope_toggle, &mut self.apps, &mut self.status, &mut self.sort,
             &mut self.previous, &mut self.page, &mut self.next, &mut self.index_settings, &mut self.retry] {
             rect.x += dx;
         }
@@ -278,6 +291,7 @@ pub enum Hit {
     BookmarkOverflow,
     BookmarksBar,
     BookmarkSplitter,
+    PreviewSplitter,
     Splitter,
     PaneSplitter,
     ColumnDivider(usize),
@@ -327,7 +341,7 @@ impl ChromeLayout {
         for index in first..(first + visible).min(input.tab_count) {
             let rect = Rect::clamped(x, tab_y, natural, tab_h);
             let close = Rect::clamped(rect.right() - s(8) - s(24), tab_y + (tab_h - s(24)) / 2, s(24), s(24));
-            let show_close = natural >= s(96) || index == input.active_tab;
+            let show_close = natural >= s(if count<=4{96}else{148}) || index == input.active_tab;
             layout.tabs.push(TabSlot { index, rect, close, show_close });
             x += natural;
         }
@@ -386,17 +400,27 @@ impl ChromeLayout {
 
         // Command bar: compact labels first, then wrap without losing actions.
         let cmd_y = layout.nav_row.bottom();
-        let groups: Vec<(usize, Vec<CommandId>)> = COMMAND_GROUPS.iter().enumerate().filter_map(|(index, group)| {
-            let items: Vec<CommandId> = group.iter().copied().filter(|id| input.command_bar.item_visible(id.preference())).collect();
+        let mut groups: Vec<(usize, Vec<CommandId>)> = COMMAND_GROUPS.iter().enumerate().filter_map(|(index, group)| {
+            let items: Vec<CommandId> = group.iter().copied().filter(|id| id.preference().is_none_or(|item| input.command_bar.item_visible(item))).collect();
             (!items.is_empty()).then_some((index, items))
         }).collect();
+        // Custom buttons form their own group in front of "More".
+        let custom_count = input.command_bar.custom.len().min(u16::MAX as usize);
+        if custom_count > 0 {
+            let at = groups.iter().position(|(index, _)| *index >= 3).unwrap_or(groups.len());
+            groups.insert(at, (usize::MAX - 1, (0..custom_count as u16).map(CommandId::Custom).collect()));
+        }
+        let natural = |id: CommandId| match id {
+            CommandId::Custom(i) => input.custom_command_widths.get(i as usize).copied().filter(|w| *w > 0).unwrap_or(s(40)),
+            _ => s(id.width()),
+        };
         let margin = s(12).min(width / 2);
         let limit = (width - margin).max(margin);
         let available = limit - margin;
         let gap = s(2);
         let group_gap = s(13);
         let count: usize = groups.iter().map(|(_, items)| items.len()).sum();
-        let natural_width: i32 = groups.iter().flat_map(|(_, items)| items).map(|id| s(id.width())).sum::<i32>()
+        let natural_width: i32 = groups.iter().flat_map(|(_, items)| items).map(|id| natural(*id)).sum::<i32>()
             + gap * count.saturating_sub(1) as i32 + group_gap * groups.len().saturating_sub(1) as i32;
         let compact = natural_width > available;
         layout.compact_commands = compact;
@@ -405,7 +429,7 @@ impl ChromeLayout {
         let mut cx = margin;
         if input.command_bar.visible && available > 0 {
             for (group_index, group) in &groups {
-                let button_width = |id: CommandId| if compact { s(40) } else { s(id.width()) };
+                let button_width = |id: CommandId| if compact { s(40) } else { natural(id) };
                 let first_width = button_width(group[0]).min(available);
                 let panes_on_right = *group_index == COMMAND_GROUPS.len() - 1 && !compact;
                 if panes_on_right {
@@ -440,6 +464,19 @@ impl ChromeLayout {
         layout.search_panel.sort = layout.command_rect(CommandId::Sort).unwrap_or(layout.search);
         if input.search_panel_open {
             layout.search_panel.close = Rect::clamped(layout.search.right()-s(34),field_y,s(30),field_h);
+        }
+        if input.quick_scope {
+            let right=layout.search.right()-s(34);
+            layout.search_panel.scope_toggle=Rect::clamped(right-s(26),field_y,s(26),field_h);
+        }
+
+        if input.search_panel_open && input.search_apps {
+            let right=if input.quick_scope{layout.search_panel.scope_toggle.x}else{layout.search_panel.close.x};
+            // Keep at least 90 DIPs available for typing. Narrow windows
+            // expose installed apps through Search Options.
+            if right-layout.search.x>=s(160){
+                layout.search_panel.apps=Rect::clamped(right-s(62),field_y,s(62),field_h);
+            }
         }
 
         // Status bar and content.
@@ -569,6 +606,8 @@ impl ChromeLayout {
         }
         if self.bookmark_overflow.contains(x,y){return Hit::BookmarkOverflow;}
         if self.nav_row.contains(x, y) {
+            if self.search_panel.apps.contains(x,y){return Hit::SearchPanel(SearchPanelHit::Apps);}
+            if self.search_panel.scope_toggle.contains(x,y){return Hit::SearchPanel(SearchPanelHit::ToggleScope);}
             if self.search_panel.close.contains(x,y) { return Hit::SearchPanel(SearchPanelHit::Close); }
             for (rect, hit) in [(self.back, Hit::Back), (self.forward, Hit::Forward), (self.up, Hit::Up),
                 (self.refresh, Hit::Refresh), (self.command_toggle,Hit::ToggleCommandBar), (self.address, Hit::Address), (self.search, Hit::Search)] {
@@ -617,7 +656,7 @@ impl ChromeLayout {
         else if active >= first + visible { first = active + 1 - visible; }
         self.set_tab_viewport(count,first);
         for slot in self.tabs.iter_mut() {
-            slot.show_close = self.vertical_tabs || slot.rect.width >= scale(96, self.dpi) || slot.index == active;
+            slot.show_close = self.vertical_tabs || slot.rect.width >= scale(if count<=4{96}else{148}, self.dpi) || slot.index == active;
         }
     }
 
@@ -676,12 +715,12 @@ pub fn format_size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    static DEFAULT_COMMAND_BAR: CommandBarPreferences = CommandBarPreferences { visible: true, hidden_items: Vec::new() };
+    static DEFAULT_COMMAND_BAR: CommandBarPreferences = CommandBarPreferences { visible: true, hidden_items: Vec::new(), custom: Vec::new() };
 
     fn input(width: i32, tabs: usize, active: usize, dpi: u32) -> ChromeInput<'static> {
         ChromeInput { tab_placement:zsdesk_core::model::explorer::TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,width, height: 800, dpi, caption_width: scale(138, dpi), caption_button: None,
             tab_count: tabs, active_tab: active, show_tab_list:true, show_tree: true, tree_width: scale(220, dpi), show_bookmarks: true,bookmarks_on_right:false,bookmark_dropdown:false,bookmarks_width:scale(210,dpi),
-            command_bar: &DEFAULT_COMMAND_BAR, status_bar: true, bookmark_widths: &[], search_panel_open: false }
+            command_bar: &DEFAULT_COMMAND_BAR, status_bar: true, bookmark_widths: &[], custom_command_widths: &[], search_panel_open: false, quick_scope: false, search_apps:false }
     }
 
     #[test]
@@ -792,6 +831,18 @@ mod tests {
                 assert!(layout.search_panel.card.is_empty());
                 assert!(layout.address.right()<layout.search.x);
                 assert_eq!(layout.hit(layout.search.x+1,layout.search.y+1),Hit::Search);
+                let before_close=layout.search_panel.close.x-1;
+                assert_eq!(layout.hit(before_close,layout.search.y+1),Hit::Search);
+                let switch=ChromeLayout::new(&ChromeInput{search_panel_open:true,quick_scope:true,search_apps:true,tab_placement:placement,
+                    height:scale(900,dpi),..input(scale(width,dpi),6,2,dpi)});
+                let scope=switch.search_panel.scope_toggle;
+                assert!(scope.x>switch.search.x && scope.right()==switch.search_panel.close.x);
+                assert_eq!(switch.hit(scope.x+1,scope.y+1),Hit::SearchPanel(SearchPanelHit::ToggleScope));
+                let apps=switch.search_panel.apps;
+                if !apps.is_empty(){
+                    assert!(apps.right()<=scope.x && apps.x-switch.search.x>=scale(90,dpi));
+                    assert_eq!(switch.hit(apps.x+1,apps.y+1),Hit::SearchPanel(SearchPanelHit::Apps));
+                }
                 let close=layout.search_panel.close;
                 assert!(!close.is_empty());
                 assert_eq!(layout.hit(close.x+1,close.y+1),Hit::SearchPanel(SearchPanelHit::Close));
@@ -802,7 +853,7 @@ mod tests {
     #[test]
     fn expanded_search_wraps_filters_in_a_constrained_content_region() {
         let panel = SearchPanelLayout::new(340, 0, 96);
-        assert_eq!(panel.categories.len(), 6);
+        assert_eq!(panel.categories.len(), 7);
         assert!(panel.categories.last().unwrap().y > panel.categories[0].y);
         assert!(panel.previous.y > panel.index_settings.y);
         assert!(panel.categories.iter().all(|chip| chip.x >= panel.card.x && chip.right() <= panel.card.right()));
@@ -864,6 +915,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn crowded_tabs_keep_their_width_and_position_when_the_active_tab_changes() {
+        for dpi in [96,144,192] {
+            let before=ChromeLayout::new(&input(scale(1370,dpi),9,8,dpi));
+            let mut after=ChromeLayout::new(&input(scale(1370,dpi),9,3,dpi));
+            after.retain_tab_viewport(&before,9,3);
+            assert_eq!(after.tabs.len(),9);
+            for (old,new) in before.tabs.iter().zip(&after.tabs){
+                assert_eq!(old.rect,new.rect);
+                assert_eq!(new.rect.width,after.tabs[0].rect.width);
+                assert_eq!(new.show_close,new.index==3);
+            }
+        }
+    }
     #[test]
     fn active_tab_stays_visible_when_tabs_overflow() {
         let l = ChromeLayout::new(&input(900, 40, 37, 96));
@@ -1007,9 +1072,28 @@ mod tests {
             assert_eq!(l.hit(l.command_toggle.x+1,l.command_toggle.y+1),Hit::ToggleCommandBar);
             assert!(l.search.right()<l.command_toggle.x);
         }
-        let preferences = CommandBarPreferences { visible: true, hidden_items: CommandBarItem::ALL.to_vec() };
+        let preferences = CommandBarPreferences { visible: true, hidden_items: CommandBarItem::ALL.to_vec(), custom: Vec::new() };
         let l = ChromeLayout::new(&ChromeInput { command_bar: &preferences, ..input(1400, 1, 0, 96) });
         assert!(l.command_row.is_empty());
+    }
+
+    #[test]
+    fn custom_commands_sit_between_view_and_more() {
+        use zsdesk_core::model::explorer::CustomCommand;
+        let preferences = CommandBarPreferences { custom: vec![CustomCommand::default(), CustomCommand::default()], ..Default::default() };
+        let widths = [scale(96, 96), 0];
+        let l = ChromeLayout::new(&ChromeInput { command_bar: &preferences, custom_command_widths: &widths, ..input(1600, 1, 0, 96) });
+        let view = l.command_rect(CommandId::View).unwrap();
+        let first = l.command_rect(CommandId::Custom(0)).unwrap();
+        let second = l.command_rect(CommandId::Custom(1)).unwrap();
+        let more = l.command_rect(CommandId::More).unwrap();
+        assert!(view.right() < first.x && first.right() < second.x && second.right() < more.x);
+        assert_eq!(first.width, 96);
+        assert_eq!(second.width, 40);
+        assert_eq!(l.hit(first.x + 2, first.y + 2), Hit::Command(CommandId::Custom(0)));
+        // Narrow windows keep custom buttons, icon-only.
+        let narrow = ChromeLayout::new(&ChromeInput { command_bar: &preferences, custom_command_widths: &widths, ..input(420, 1, 0, 96) });
+        assert_eq!(narrow.command_rect(CommandId::Custom(0)).unwrap().width, 40);
     }
 
     #[test]

@@ -39,6 +39,27 @@ impl WindowState {
 
     pub(super) unsafe fn action(&mut self, id: usize, _value: isize) {
         match id {
+            ACTION_PICKER_TREE if self.picker.is_some() && self.session.ui.show_tree && self.tree.is_none() => {
+                self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
+                self.relayout();self.theme_children();self.position_children();self.invalidate();
+            }
+            ACTION_EMPTY_BIN if self.browser_role==BrowserRole::RecycleBin && self.pending.is_none()
+                && self.navigation_epoch==_value as u64 && self.browser.as_ref().is_some_and(|b|{
+                    use windows::{core::Interface, Win32::UI::Shell::{IFolderView2,SVGIO_ALLVIEW}};
+                    unsafe{b.current_view().and_then(|v|v.cast::<IFolderView2>()).and_then(|v|v.ItemCount(SVGIO_ALLVIEW))}.is_ok_and(|n|n==0)
+                }) => {
+                context_menu::close(self.hwnd);
+                match self.reset_browser_host(){
+                    Ok(())=>{self.release_idle_graphics();unsafe{self.navigate_current();}},
+                    Err(error)=>self.show_message(error.to_string()),
+                }
+            }
+            ACTION_FOLDER_FILTER => self.edit_folder_filter(),
+            ACTION_PICKER_JUMP if self.picker.is_some() => {
+                if let Some(path)=super::listary::most_recent_folder(&self.config_path){
+                    unsafe{self.navigate_to(ShellLocation::Path(path));}
+                }else{self.show_message(zsdesk_core::i18n::text("没有已打开的文件夹可供跳转").into());}
+            }
             ACTION_COMMIT_ADDRESS => unsafe { self.commit_address() },
             ACTION_CANCEL_ADDRESS => { self.end_address_edit(); self.focus_view(); }
             ACTION_END_ADDRESS_EDIT => if unsafe { GetFocus() } != self.address_edit { self.end_address_edit(); },
@@ -146,7 +167,7 @@ impl WindowState {
     fn row_of(&self, hit: Hit) -> Option<LayoutRect> {
         Some(match hit {
             Hit::ColumnDivider(i)=>self.column_divider(i),
-            Hit::None | Hit::Splitter | Hit::PaneSplitter | Hit::TabSplitter | Hit::BookmarkSplitter => return None,
+            Hit::None | Hit::Splitter | Hit::PaneSplitter | Hit::TabSplitter | Hit::BookmarkSplitter | Hit::PreviewSplitter => return None,
             Hit::TabScrollbar=>self.layout.tab_panel,
             Hit::PaneHeader(index)=>self.layout.pane_headers[index],
             Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab if self.layout.vertical_tabs=>self.layout.tab_panel,
@@ -184,6 +205,11 @@ impl WindowState {
                         let labels = [zsdesk_core::i18n::text("全部文件和文件夹"), zsdesk_core::i18n::text("只显示文件夹"), zsdesk_core::i18n::text("只显示文档"), zsdesk_core::i18n::text("只显示图片"), zsdesk_core::i18n::text("只显示视频"), zsdesk_core::i18n::text("只显示音频")];
                         (labels.get(index as usize).copied().unwrap_or("").into(), panel.categories.get(index as usize).copied().unwrap_or_default())
                     }
+                    SearchPanelHit::Apps => (zsdesk_core::i18n::text("匹配的应用").into(),panel.apps),
+                    SearchPanelHit::ToggleScope => {
+                        let label=if self.search_controls().scope.is_some(){"当前文件夹 · 切换到全部磁盘"}else{"全部磁盘 · 切换到文件夹"};
+                        (zsdesk_core::i18n::text(label).into(),panel.scope_toggle)
+                    }
                     SearchPanelHit::Scope => {
                         let scope = self.search_controls().scope.map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| zsdesk_core::i18n::text("全部磁盘").into());
                         (zsdesk_core::tr_format!("搜索范围：{scope}；点击更改", scope=scope), panel.scope)
@@ -200,8 +226,9 @@ impl WindowState {
                     } else { (String::new(), LayoutRect::default()) },
                 }
             }
+            Hit::Command(CommandId::Custom(index)) => (self.custom_command_tooltip(index as usize), self.layout.command_rect(CommandId::Custom(index)).unwrap_or_default()),
             Hit::Command(id) => (id.tooltip().into(), self.layout.command_rect(id).unwrap_or_default()),
-            Hit::BookmarkOverflow=>(zsdesk_core::i18n::text("收藏夹").into(),self.layout.bookmark_overflow),
+            Hit::BookmarkOverflow=>(zsdesk_core::i18n::text("Ctrl+D 收藏当前目录，也可拖入文件夹").into(),self.layout.bookmark_overflow),
             Hit::Bookmark(i) => (self.bookmark_index(i).and_then(|index|self.session.bookmarks.get(index)).map(|b|if b.is_folder{if self.session.ui.bookmark_display==zsdesk_core::model::explorer::BookmarkDisplay::Categories{b.display_name.clone()}else{zsdesk_core::tr_format!("{}：点击展开或折叠，拖入项目可分类", b.display_name)}}else{b.target.address()}).unwrap_or_default(), self.layout.bookmarks.get(i).copied().unwrap_or_default()),
             Hit::StatusDetails => (zsdesk_core::i18n::text("在窗口中显示每一项的相关信息 (Ctrl+Shift+6)").into(), self.layout.status_details),
             Hit::StatusTiles => (zsdesk_core::i18n::text("使用大缩略图显示项 (Ctrl+Shift+2)").into(), self.layout.status_tiles),
@@ -226,6 +253,14 @@ impl WindowState {
             let x=unsafe{GetSystemMetricsForDpi(SM_CXDRAG,self.dpi)}.max(1);let y=unsafe{GetSystemMetricsForDpi(SM_CYDRAG,self.dpi)}.max(1);
             if (p.x-drag.start.x).abs()>x||(p.y-drag.start.y).abs()>y{drag.moved=true;}
             drag.point=p;self.bookmark_drag=Some(drag);self.set_hover(self.chrome_hit(p.x,p.y),None);self.invalidate_rect(self.layout.bookmarks_row);return;
+        }
+        if let Some((start, initial)) = self.preview_resize {
+            let pixels = i64::from(initial + start - p.x);
+            self.session.ui.preview_width = Some((pixels * 96 / i64::from(self.interface_dpi())).clamp(120,32767) as i32);
+            self.relayout();
+            self.position_children();
+            self.invalidate();
+            return;
         }
         if let Some((start_x,start_width))=self.bookmark_resize {
             let width=(start_width+start_x-p.x).max(self.s(120));
@@ -256,8 +291,7 @@ impl WindowState {
         }
         if let Some(mut drag) = self.tab_drag {
             let threshold = unsafe { GetSystemMetricsForDpi(if self.layout.vertical_tabs { SM_CYDRAG } else { SM_CXDRAG }, self.dpi) };
-            let axis=if self.layout.vertical_tabs{p.y}else{p.x};
-            if !drag.moved && (axis - drag.start_axis).abs() > threshold { drag.moved = true; }
+            if !drag.moved && (p.x-drag.start.x).abs().max((p.y-drag.start.y).abs()) > threshold { drag.moved = true; }
             if drag.moved {
                 let target = self.layout.tab_drag_target(p.x, p.y);
                 if let Some(target) = target.filter(|&t| t != drag.index && t < self.session.tabs.len()) {
@@ -299,8 +333,14 @@ impl WindowState {
             },
             Hit::Tab(i) => {
                 unsafe { self.select_tab(i); }
-                self.tab_drag = Some(TabDrag { index: self.session.active_tab, start_axis: if self.layout.vertical_tabs{p.y}else{p.x}, moved: false });
+                self.tab_drag = Some(TabDrag { index: self.session.active_tab, start: p, moved: false });
                 unsafe { SetCapture(self.hwnd); }
+            }
+            Hit::PreviewSplitter => {
+                if let Some(rect) = self.preview_rect {
+                    self.preview_resize = Some((p.x, rect.width));
+                    unsafe { SetCapture(self.hwnd); }
+                }
             }
             Hit::BookmarkSplitter=>{self.bookmark_resize=Some((p.x,self.layout.bookmarks_row.width));unsafe{SetCapture(self.hwnd);}},
             Hit::Splitter => { self.splitter_drag = Some((p.x, self.layout.tree.width)); unsafe { SetCapture(self.hwnd); } }
@@ -322,11 +362,19 @@ impl WindowState {
         if let Some(drag)=self.bookmark_drag.take(){
             if drag.moved{if had_capture{let _=unsafe{ReleaseCapture()};}self.finish_bookmark_drag(drag.id,p);self.invalidate_rect(self.layout.bookmarks_row);return;}
         }
+        if self.preview_resize.take().is_some() {
+            if had_capture {let _=unsafe{ReleaseCapture()};}
+            let width=self.session.ui.preview_width;
+            if let Err(error)=storage::update_shared_ui(&self.config_path,|ui|ui.preview_width=width){self.show_message(error.to_string());}
+            self.invalidate();
+            return;
+        }
         if self.bookmark_resize.take().is_some(){if had_capture{let _=unsafe{ReleaseCapture()};}self.save();self.invalidate();return;}
         if self.pane_splitter_drag.take().is_some() {if had_capture{let _=unsafe{ReleaseCapture()};}self.save();self.invalidate();return;}
         if self.splitter_drag.take().is_some() { if had_capture { let _ = unsafe { ReleaseCapture() }; } self.save(); self.invalidate(); return; }
         if let Some(drag) = self.tab_drag.take() {
             if had_capture { let _ = unsafe { ReleaseCapture() }; }
+            if drag.moved && self.merge_dragged_tab(drag.index,p){return;}
             if drag.moved && self.tab_dragged_out(p) { unsafe { self.tear_off_tab(drag.index); } return; }
             if drag.moved { self.save(); }
             return;
@@ -421,6 +469,7 @@ impl WindowState {
             Hit::Tab(i) | Hit::TabClose(i) => unsafe { self.tab_menu(i) },
             Hit::Bookmark(i) => unsafe { self.bookmark_menu(i) },
             Hit::BookmarksBar | Hit::BookmarkOverflow => unsafe { self.bookmarks_bar_menu() },
+            Hit::Command(id) => self.command_bar_menu(id),
             Hit::Address => {
                 let target = match self.crumb_at(p.x, p.y) { Some(CrumbPart::Crumb(i)) => self.crumbs[i].location.clone(), _ => self.current_location().clone() };
                 let spec = menus::menu(vec![
@@ -515,6 +564,7 @@ impl WindowState {
             CommandId::More => unsafe { self.more_menu() },
             CommandId::DetailsPane => unsafe { self.execute(Command::ToggleDetails) },
             CommandId::PreviewPane => unsafe { self.execute(Command::TogglePreview) },
+            CommandId::Custom(index) => self.run_custom_command(index as usize),
         }
         self.focus_view();
     }
@@ -572,8 +622,54 @@ impl WindowState {
             extensions, hidden,
         };
         let anchor = self.layout.command_rect(CommandId::View);
-        let choice = popup(self.hwnd, &menus::view_menu(mode, icon, show), anchor);
+        let mut menu = menus::view_menu(mode, icon, show);
+        if mode == 4 && !self.columns.active {
+            let mut columns=Vec::new();
+            if let Some((modified,created))=self.browser.as_ref().and_then(|browser|browser.date_columns()){
+                columns.push(menus::entry(zsdesk_core::i18n::text("修改时间"),"column-modified",true,modified));
+                columns.push(menus::entry(zsdesk_core::i18n::text("创建时间"),"column-created",true,created));
+            }
+            columns.push(menus::item(zsdesk_core::i18n::text("选择详细信息…"),"column-choose"));
+            if self.current_location().as_path().is_some() {
+                columns.push(menus::MenuItemSpec::Separator);
+                columns.push(menus::item(zsdesk_core::i18n::text("将当前列设为所有文件夹的默认列"),"column-set-default"));
+                columns.push(menus::entry(zsdesk_core::i18n::text("恢复系统默认列"),"column-reset-default",!self.session.ui.columns.folder_default.is_empty(),false));
+            }
+            menu.items.push(menus::submenu(zsdesk_core::i18n::text("详细信息列"),columns));
+        }
+        let choice = popup(self.hwnd, &menu, anchor);
         match choice.as_deref() {
+            Some("column-choose")=>{
+                if let Some(browser)=&self.browser {
+                    match super::detail_columns::choose(self.hwnd,browser,self.dark){
+                        Ok(true)=>{unsafe{self.capture_active();}self.save();}
+                        Ok(false)=>{}
+                        Err(error)=>self.show_message(error.to_string()),
+                    }
+                }
+            }
+            Some(id @ ("column-set-default" | "column-reset-default")) => {
+                let captured=if id=="column-set-default" {self.browser.as_ref().and_then(|browser|browser.current_columns())} else {Some((Vec::new(),0))};
+                if let Some((columns,dpi))=captured {
+                    match crate::storage::update_shared_ui(&self.config_path,|ui|{
+                        ui.columns.folder_default=columns;ui.columns.folder_default_dpi=dpi;ui.columns.custom_folders.clear();ui.columns.clone()
+                    }) {
+                        Ok(saved)=>{
+                            let set=!saved.folder_default.is_empty();self.session.ui.columns=saved;
+                            self.show_message(zsdesk_core::i18n::text(if set {"已设为默认列，打开其他文件夹时生效"} else {"已恢复系统默认列，新打开的文件夹按文件夹类型显示"}).into());
+                        }
+                        Err(error)=>self.show_message(error.to_string()),
+                    }
+                }
+            }
+            Some(id @ ("column-modified" | "column-created")) => {
+                if let Some(browser) = &self.browser {
+                    match browser.toggle_date_column(id=="column-created") {
+                        Ok(()) => { unsafe { self.capture_active(); } self.save(); },
+                        Err(error) => self.show_message(error.to_string()),
+                    }
+                }
+            }
             Some("show-nav") => {
                 self.session.ui.show_tree = !show.navigation;self.rebuild_navigation_tree();self.save();unsafe{self.resize();}
                 // A hidden tree is not synced while navigating; catch up when shown again.
@@ -740,7 +836,7 @@ impl WindowState {
             }
             return true;
         }
-        if id.starts_with("appearance-") { if crate::edition::THEMED { self.apply_appearance_choice(id); } return true; }
+        if id.starts_with("appearance-") { if crate::edition::THEMED || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); } return true; }
         if id=="integration-file-dialog-takeover" {
             self.toggle_file_dialog_takeover();return true;
         }
@@ -758,7 +854,7 @@ impl WindowState {
 
     unsafe fn app_menu(&mut self) {
         self.sync_search_preferences();
-        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.startup_location=saved.ui.startup_location;
+        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.startup_location=saved.ui.startup_location;
             self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
             self.session.ui.double_click_blank_up=saved.ui.double_click_blank_up;
             self.session.ui.context_menu=saved.ui.context_menu;crate::context_preferences::publish(&self.config_path,&self.session.ui.context_menu);}
@@ -785,7 +881,7 @@ impl WindowState {
                 Err(error)=>self.show_message(error.to_string()),
             },
             Some("diagnostics")=>if let Err(error)=diagnostics::show(self.hwnd){self.show_message(zsdesk_core::tr_format!("无法打开诊断日志：{error}", error=error));},
-            Some("quick-search-shortcut") => match crate::quick_search::shortcut::edit(self.hwnd,&self.config_path) {
+            Some("quick-search-shortcut" | "shortcuts-global") => match crate::quick_search::shortcut::edit(self.hwnd,&self.config_path) {
                 Ok(Some(message))=>self.show_message(message), Err(error)=>self.show_message(error.to_string()), _=>{}
             },
             Some("system-text-size")=>{
@@ -814,17 +910,26 @@ impl WindowState {
                     _=>{let Some(path)=zsdesk_windows::desktop::pick_folder(self.hwnd,zsdesk_core::i18n::text("选择新标签页打开的文件夹"))else{return;};NewTabLocation::Folder(path)}};
                 match storage::save_new_tab_location(&self.config_path,&location){Ok(())=>{self.session.ui.new_tab_location=location;self.show_message(zsdesk_core::i18n::text("新标签页位置已保存").into());},Err(error)=>self.show_message(zsdesk_core::tr_format!("新标签页位置未保存：{error}", error=error))}
             },
+            Some(id @ ("tab-color-selected" | "tab-color-inactive")) => self.apply_interface_choice(id),
             Some("search-rebuild-index") => self.rebuild_search_index(),
             Some("dual-pane") => self.toggle_dual_pane(),
             Some(id) if self.search_engine_menu_action(id) => {},
-            Some("search-everything-program") => {
-                if self.session.ui.search_backend.is_builtin(){return;}
-                match crate::fast_search::everything::choose_executable(self.hwnd){
-                    Ok(Some(path))=>{self.session.ui.everything_executable=Some(path);self.session.ui.search_backend=zsdesk_core::model::explorer::SearchBackendPreference::Everything;if self.persist_search_preferences(){self.search_backend_changed();if let Err(error)=super::diagnostics::show_search(self.hwnd,&self.config_path){self.show_message(zsdesk_core::tr_format!("无法显示搜索引擎状态：{error:#}", error=error));}}},
+            Some(id @ ("search-backend-everything"|"search-everything-program")) => {
+                let saved=self.session.ui.everything_executable.as_deref();
+                let choice=if id=="search-backend-everything" && crate::fast_search::everything::available(saved){
+                    Ok(self.session.ui.everything_executable.clone())
+                }else{crate::fast_search::everything::choose_executable(self.hwnd)};
+                match choice{
+                    Ok(Some(path))=>{
+                        self.session.ui.everything_executable=Some(path);
+                        self.session.ui.search_backend=zsdesk_core::model::explorer::SearchBackendPreference::Everything;
+                        if self.persist_search_preferences(){self.search_backend_changed();}
+                    }
                     Ok(None)=>{},Err(error)=>self.show_message(error.to_string()),
                 }
             },
-            Some(id) if id.starts_with("appearance-") => if crate::edition::THEMED { self.apply_appearance_choice(id); },
+            Some(id) if id.starts_with("custom-command-") => self.custom_command_action(&id["custom-command-".len()..]),
+            Some(id) if id.starts_with("appearance-") => if crate::edition::THEMED || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); },
             Some(id) if id.starts_with("context-menu-") || id.starts_with("context-action-") => {
                 if menus::apply_context_menu_setting(&mut self.session.ui.context_menu,id){
                     if !self.persist_context_menu(){return;}
@@ -862,6 +967,14 @@ impl WindowState {
             Some("bookmark") => self.add_current_bookmark(),
             Some("folder-options") => open_folder_options(),
             Some(id) if menus::apply_interface_setting(&mut self.session.ui.clone(), id) => self.apply_interface_choice(id),
+            Some("file-colors")=>{if let Err(error)=self.colors_menu(){self.show_message(error.to_string());}},
+            Some("folder-filter")=>self.edit_folder_filter(),
+            Some("quick-access-remove")=>{
+                if let Err(error)=self.remove_quick_access(){self.show_message(error.to_string());}
+            }
+            Some("local-keys") => {
+                if let Err(error)=self.edit_local_shortcuts(){self.show_message(error.to_string());}
+            }
             Some("shortcuts") => {
                 let text = shortcut_help_text();
                 if let Err(error)=crate::utility_panel::shortcuts(self.hwnd,&self.config_path,text){self.show_message(zsdesk_core::tr_format!("无法打开快捷键窗口：{error:#}", error=error));}
@@ -925,7 +1038,7 @@ impl WindowState {
     }
 
     /// Applies an interface preference chosen in ≡ and refreshes what it affects.
-    fn publish_input_preferences(&self){
+    pub(super) fn publish_input_preferences(&self){
         struct Target{pid:u32,key:Vec<u16>}
         unsafe extern "system" fn each(window:HWND,parameter:LPARAM)->windows::core::BOOL{
             let target=unsafe{&*(parameter.0 as*const Target)};let mut pid=0;
@@ -938,11 +1051,56 @@ impl WindowState {
         let _=unsafe{EnumWindows(Some(each),LPARAM(&target as*const Target as isize))};
     }
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
+        if id.starts_with("navigation-libraries-") {
+            match storage::update_shared_ui(&self.config_path,|ui| {
+                menus::apply_interface_setting(ui,id);
+                ui.navigation_show_libraries
+            }) {
+                Ok(preference)=>{
+                    self.session.ui.navigation_show_libraries=preference;
+                    self.rebuild_navigation_tree();self.publish_input_preferences();
+                }
+                Err(error)=>self.show_message(error.to_string()),
+            }
+            return;
+        }
+        if id.starts_with("tab-radius-") || id.starts_with("tab-color-") {
+            let mut color=None;
+            if matches!(id,"tab-color-selected"|"tab-color-inactive") {
+                use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW,CHOOSECOLORW,CC_FULLOPEN,CC_RGBINIT};
+                let selected=id=="tab-color-selected";
+                let rgb=if selected {self.session.ui.tab_style.selected_color} else {self.session.ui.tab_style.inactive_color};
+                let base=if selected {self.palette.layer} else {self.palette.strip};
+                let [r,g,b]=rgb.unwrap_or([base.r,base.g,base.b]);
+                let mut custom=[0xffffffu32;16];
+                let mut dialog:CHOOSECOLORW=unsafe{std::mem::zeroed()};
+                dialog.lStructSize=std::mem::size_of_val(&dialog) as u32;
+                dialog.hwndOwner=self.hwnd.0;
+                dialog.rgbResult=u32::from_le_bytes([r,g,b,0]);
+                dialog.lpCustColors=custom.as_mut_ptr();
+                dialog.Flags=CC_FULLOPEN|CC_RGBINIT;
+                if unsafe{ChooseColorW(&mut dialog)}==0 {return;}
+                let [r,g,b,_]=dialog.rgbResult.to_le_bytes();
+                color=Some([r,g,b]);
+            }
+            match storage::update_shared_ui(&self.config_path,|ui|{
+                match id {
+                    "tab-color-selected"=>ui.tab_style.selected_color=color,
+                    "tab-color-inactive"=>ui.tab_style.inactive_color=color,
+                    _=>{menus::apply_interface_setting(ui,id);}
+                }
+                ui.tab_style
+            }) {
+                Ok(style)=>{self.session.ui.tab_style=style;self.invalidate();self.publish_input_preferences();}
+                Err(e)=>self.show_message(e.to_string()),
+            }
+            return;
+        }
         if id.starts_with("bookmarks-display-")||id.starts_with("navigation-divider-")||id.starts_with("interface-text-"){
             match storage::update_shared_ui(&self.config_path,|ui|{menus::apply_interface_setting(ui,id);(ui.bookmark_display,ui.navigation_divider,ui.interface_text_percent)}){
                 Ok((display,divider,percent))=>{
                     unsafe{self.commit_bookmark_rename();}self.session.ui.bookmark_display=display;self.session.ui.navigation_divider=divider;
-                    if self.session.ui.interface_text_percent!=percent{self.session.ui.interface_text_percent=percent;unsafe{self.update_font();}self.crumbs_for=None;}
+                    if self.session.ui.interface_text_percent!=percent{self.set_text_percent(percent);}
                     self.measure_bookmarks();unsafe{self.resize();}self.invalidate();self.publish_input_preferences();
                 },
                 Err(e)=>self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}",e=e)),
@@ -985,14 +1143,14 @@ impl WindowState {
         if !menus::apply_interface_setting(&mut self.session.ui,id) { return; }
         if id.starts_with("tab-placement-"){self.side_tab_first=None;self.side_tab_wheel=0;}
         zsdesk_windows::shell::set_open_archives_externally(self.session.ui.archives_open_externally);
-        if (id.starts_with("search-backend-")||id.starts_with("search-native-")||id=="everything-folder-sizes"||id=="search-everything-auto")&&!self.persist_search_preferences(){return;}
+        if (id.starts_with("search-backend-")||id.starts_with("search-native-")||id=="everything-folder-sizes"||id=="search-everything-clear")&&!self.persist_search_preferences(){return;}
+        if id=="search-applications" && self.session.ui.search_applications {crate::application_search::warm();}
         if id=="everything-folder-sizes" {self.cancel_folder_sizes();}
         if id=="interface-navigation" || id=="navigation-recycle-bin" || id=="navigation-network" || id.starts_with("navigation-this-pc-") {self.rebuild_navigation_tree();}
         self.crumbs_for=None;
-        if id=="search-all-files" || id=="search-current-folder"{
-            let scope=if self.session.ui.search_all_files{None}else{
-                self.search_scope.as_ref().unwrap_or_else(||self.current_location()).as_path().map(PathBuf::from)
-            };
+        if matches!(id,"search-all-files"|"search-current-folder"|"search-switch-scope"){
+            let origin=self.search_scope.as_ref().unwrap_or_else(||self.current_location());
+            let scope=super::integrated_search::default_scope(&self.session.ui,origin);
             self.search_controls_mut().scope=scope;
             unsafe{SetTimer(Some(self.hwnd),TIMER_SEARCH,20,None);}
         }
@@ -1000,7 +1158,7 @@ impl WindowState {
         if id=="explorer-tray"{crate::runtime::refresh_tray();}
         self.measure_bookmarks();self.relayout();self.position_children();
         if id=="everything-folder-sizes" {self.poll_folder_sizes();}
-        if id.starts_with("search-backend-")||id.starts_with("search-native-")||id=="search-everything-auto"{self.search_backend_changed();}
+        if id.starts_with("search-backend-")||id.starts_with("search-native-")||id=="search-everything-clear"{self.search_backend_changed();}
         if (id=="navigation-auto-expand" || id=="navigation-expand-system" || id=="interface-navigation") && self.pending.is_none() && self.session.ui.show_tree {
             if let Some(tree)=&self.tree {
                 let location=self.current_location();
@@ -1014,8 +1172,7 @@ impl WindowState {
     fn search_engine_menu_action(&mut self, id: &str) -> bool {
         match id {
             "search-engine-status"=>{self.sync_search_preferences();if let Err(error)=super::diagnostics::show_search(self.hwnd,&self.config_path){self.show_message(zsdesk_core::tr_format!("无法显示搜索引擎状态：{error:#}", error=error));}},
-            "search-index-settings" => self.launch_search_settings(false),
-            "search-everything-service" => self.launch_search_settings(true),
+            "search-index-settings" => self.launch_search_settings(),
             _ => return false,
         };
         true
@@ -1031,7 +1188,9 @@ impl WindowState {
         }
         let Ok(exe) = std::env::current_exe() else { return };
         let backup = self.config_path.with_file_name("takeover-backup.json");
-        match integration::apply(level, &exe, &backup) {
+        let result=if level==Integration::Default{integration::apply_confirmed_default(&exe,&backup)}
+            else{integration::apply(level,&exe,&backup)};
+        match result {
             Ok(()) => {
                 let message=match level {
                 Integration::Off => zsdesk_core::i18n::text("已恢复接管前的文件夹设置").into(),
@@ -1041,7 +1200,7 @@ impl WindowState {
                 if let Err(error)=crate::routing_control::configure(&self.config_path,level==Integration::Default,self.hwnd){self.show_message(zsdesk_core::tr_format!("文件夹设置已保存；文件位置转发未更新：{error}", error=error));}
                 if let Err(error)=crate::quick_search::start_if_enabled(&self.config_path){self.show_message(zsdesk_core::tr_format!("后台接管未启动：{error}", error=error));}
             },
-            Err(error) => self.show_message(zsdesk_core::tr_format!("系统集成失败，已回滚：{error}", error=error)),
+            Err(error) => self.show_message(zsdesk_core::tr_format!("系统集成未完成：{error}", error=error)),
         }
     }
 

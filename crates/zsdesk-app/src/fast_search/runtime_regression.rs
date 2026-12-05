@@ -193,9 +193,8 @@ fn opening_search_only_warms_existing_rows_and_historical_skips_stay_in_diagnost
 }
 
 #[test]fn builtin_preference_blocks_everything_entry_points()->Result<()>{
-    let fixture=Fixture::new(&std::env::temp_dir())?;let profile=fixture.root.join("explorer-session.json");let mut session=crate::storage::default_session();
-    session.ui.search_backend=BackendPreference::NativeNtfs;session.ui.search_backend_configured=true;crate::storage::save(&profile,&session)?;
-    assert!(require_everything(&profile).is_err());assert!(everything::open_settings(&profile).is_err());assert!(everything::enable_service(&profile).is_err());
+    let fixture=Fixture::new(&std::env::temp_dir())?;let profile=fixture.root.join("explorer-session.json");let session=crate::storage::default_session();crate::storage::save(&profile,&session)?;
+    assert!(require_everything(&profile).is_err());assert!(everything::open_settings(&profile).is_err());
     assert!(everything::query_folder_sizes(&profile,&[],1,||false).is_err());assert!(everything::query_page(&profile,&everything::QueryOptions::default(),1,||false).is_err());
     assert!(!fixture.index.exists());Ok(())
 }
@@ -324,7 +323,7 @@ fn native_backend_choice_does_not_cross_start()->Result<()>{
             ensure!(Instant::now()<deadline,"backend decision timeout");thread::sleep(Duration::from_millis(5));}}
     let output=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output")?).join("backend-choice");let fixture=Fixture::new(&output)?;
     let instance=OsString::from(format!("ZSDesk.NoEngine.{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
-    let _instance=Environment::set("ZSDESK_EVERYTHING_INSTANCE",&instance);let _bundle=Environment::set("ZSDESK_EVERYTHING_BUNDLE",fixture.root.join("missing/Everything.exe").as_os_str());
+    let _instance=Environment::set("ZSDESK_EVERYTHING_INSTANCE",&instance);
     let _data=Environment::set("ZSDESK_EVERYTHING_DATA_ROOT",fixture.root.join("everything-data").as_os_str());
     let profile=fixture.root.join("explorer-session.json");let mut session=crate::storage::default_session();session.ui.search_backend=BackendPreference::Everything;crate::storage::save(&profile,&session)?;
     let service=FastSearch::new_with_options(fixture.index.clone(),HWND::default(),0,SearchOptions::default())?;
@@ -462,9 +461,14 @@ fn mapped_snapshot_latency_and_membership()->Result<()>{
                 assert_eq!(events.last().unwrap().indexed,page.total);
                 assert_eq!(events.into_iter().flat_map(|e|e.paths).collect::<Vec<_>>(),page.paths);
             }
-            times.sort();cases.push(json!({"query":term,"count":count,"median_us":times[2]}));
+            request.offset=0;request.sort=everything::SearchSort::NameAsc;
+            let mut warm=Vec::new();
+            for _ in 0..5{let(tx,rx)=mpsc::sync_channel(64);let t=Instant::now();native::execute_cached(&core,&o,None,&state,&tx,&request)?;warm.push(t.elapsed().as_micros());drop(rx);}
+            warm.sort();
+            times.sort();cases.push(json!({"query":term,"count":count,"median_us":times[2],"warm_median_us":warm[2]}));
         }
-        report.push(json!({"format":if path==&input{"installed_snapshot"}else{"compact_snapshot"},"prime_ms":prime,
+        let (rows,heap,_,_)=native::inspect(&core);
+        report.push(json!({"rows":rows,"resident_heap_bytes":heap,"format":if path==&input{"installed_snapshot"}else{"compact_snapshot"},"prime_ms":prime,
             "first_ms":first_ms,"first_total":first.total,"canonical_load_ms":loaded,"layout":layout,"cases":cases}));
         mapped::invalidate(path);
     }

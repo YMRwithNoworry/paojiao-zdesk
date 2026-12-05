@@ -8,6 +8,10 @@ use windows::{Win32::{Foundation::RECT,System::Com::{CoCreateInstance,CLSCTX_INP
     SHCreateItemFromIDList,SHCreateItemWithParent,SIGDN_DESKTOPABSOLUTEPARSING,SVGIO_ALLVIEW,
     SVSI_SELECT,SVSI_DESELECTOTHERS,SVSI_NOTAKEFOCUS,SVSI_FOCUSED,SVSI_SELECTIONMARK,ILGetSize,Common::ITEMIDLIST}}};
 
+// These non-visible Shell views provide selection and command services. Give
+// them a nonempty viewport without laying out a full explorer-sized page.
+const MENU_VIEWPORT:RECT=RECT{left:0,top:0,right:96,bottom:64};
+
 fn view_matches(view:&IShellView,item:&IShellItem)->bool{
     let Ok(view)=view.cast::<IFolderView2>()else{return false;};
     if let Ok(current)=unsafe{view.GetFolder::<IShellItem>()}{
@@ -46,12 +50,12 @@ impl BackgroundView {
                 REUSED.with(|reused|reused.set(true));return Ok(host);
             }
         }
-        let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),w!(""),WS_POPUP,0,0,640,480,None,None,None,None)}?;
+        let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),w!(""),WS_POPUP,0,0,MENU_VIEWPORT.right,MENU_VIEWPORT.bottom,None,None,None,None)}?;
         let result=(||->Result<(IExplorerBrowser,IShellView)>{
             let browser:IExplorerBrowser=unsafe{CoCreateInstance(&ExplorerBrowser,None,CLSCTX_INPROC_SERVER)}?;
             let result=(||->Result<IShellView>{
                 unsafe{browser.SetOptions(EBO_NOBORDER|EBO_NOPERSISTVIEWSTATE)?;
-                    browser.Initialize(window,&RECT{left:0,top:0,right:640,bottom:480},None)?;browser.BrowseToObject(item,0)?;}
+                    browser.Initialize(window,&MENU_VIEWPORT,None)?;browser.BrowseToObject(item,0)?;}
                 let deadline=Instant::now()+Duration::from_secs(5);
                 loop {
                     // IExplorerBrowser may expose its initial view before the
@@ -78,6 +82,37 @@ pub(super) fn prepare_folder(pidl:&[u8],request:&Request,events:&EventSet)->Resu
     let item=zsdesk_windows::shell::pidl::item_from_pidl(pidl)?;
     let host=BackgroundView::create(&item,request,events)?;
     SELECTION_CACHE.with(|cache| cache.borrow_mut().replace((SelectionNamespace::Folder(item),host)));
+    Ok(())
+}
+
+/// Load the folder's Shell extension handlers into this speculative worker
+/// before the user's first right-click. Querying a menu only builds it: no
+/// command is tracked or invoked. The first real request otherwise pays for
+/// loading every handler DLL (hundreds of milliseconds on a typical system).
+pub(super) fn warm_extensions(owner:HWND,pidl:&[u8],request:&Request,events:&EventSet)->Result<()> {
+    use windows::Win32::System::SystemServices::{SFGAO_FOLDER,SFGAO_FILESYSTEM};
+    let deadline=Instant::now()+Duration::from_secs(3);
+    let item=zsdesk_windows::shell::pidl::item_from_pidl(pidl)?;
+    let host=BackgroundView::create(&item,request,events)?;
+    checkpoint(request,events,deadline)?;
+    if let Ok(menu)=ShellMenu::for_view(&host.view,false){let _=menu.populate(false,false);}
+    // One file and one folder cover the "*", AllFilesystemObjects, Directory
+    // and Folder handler sets. Only the first visible rows are inspected.
+    let view:IFolderView2=host.view.cast()?;
+    let count=unsafe{view.ItemCount(SVGIO_ALLVIEW)}.unwrap_or(0).min(64);
+    let (mut file,mut folder)=(false,false);
+    for index in 0..count{
+        if file&&folder{break;}
+        checkpoint(request,events,deadline)?;
+        let Ok(child)=(unsafe{view.GetItem::<IShellItem>(index)})else{continue;};
+        let Ok(attributes)=(unsafe{child.GetAttributes(SFGAO_FOLDER|SFGAO_FILESYSTEM)})else{continue;};
+        if attributes.0&SFGAO_FILESYSTEM.0==0{continue;}
+        let is_folder=attributes.0&SFGAO_FOLDER.0!=0;
+        if (is_folder&&folder)||(!is_folder&&file){continue;}
+        let Some(id)=zsdesk_windows::shell::pidl::item_pidl(&child)else{continue;};
+        if let Ok(menu)=ShellMenu::for_items(owner,std::slice::from_ref(&id)){let _=menu.populate(true,false);}
+        if is_folder{folder=true;}else{file=true;}
+    }
     Ok(())
 }
 
@@ -263,13 +298,13 @@ impl SelectionSet{
 }
 
 fn make_selection_host(namespace:&SelectionNamespace,request:&Request,events:&EventSet,deadline:Instant)->Result<Rc<BackgroundView>>{
-    let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),w!(""),WS_POPUP,0,0,640,480,None,None,None,None)}?;
+    let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),w!(""),WS_POPUP,0,0,MENU_VIEWPORT.right,MENU_VIEWPORT.bottom,None,None,None,None)}?;
     let result=(||->Result<(IExplorerBrowser,IShellView)>{
         let browser:IExplorerBrowser=unsafe{CoCreateInstance(&ExplorerBrowser,None,CLSCTX_INPROC_SERVER)}?;
         let result=(||->Result<IShellView>{
             let mut options=EBO_NOBORDER|EBO_NOPERSISTVIEWSTATE;
             if matches!(namespace,SelectionNamespace::Results){options|=EBO_NAVIGATEONCE;}
-            unsafe{browser.SetOptions(options)?;browser.Initialize(window,&RECT{left:0,top:0,right:640,bottom:480},None)?;}
+            unsafe{browser.SetOptions(options)?;browser.Initialize(window,&MENU_VIEWPORT,None)?;}
             match namespace{
                 SelectionNamespace::Folder(item)=>unsafe{browser.BrowseToObject(item,0)}?,
                 SelectionNamespace::Results=>unsafe{browser.FillFromObject(None::<&IUnknown>,EBF_NODROPTARGET)}?,

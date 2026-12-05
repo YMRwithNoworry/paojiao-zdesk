@@ -6,7 +6,7 @@ enum ActionKind { Files, Folders, Mixed, MobileUpload, Other }
 
 fn action_kind(label:&str)->ActionKind {
     let label=control_label(label);
-    if matches!(label.as_str(),"从移动设备上传"|"從行動裝置上傳"|"从行动装置上传"|"upload from mobile"|"upload from mobile device"|"upload from a mobile device"){
+    if matches!(label.as_str(),"从移动设备上传"|"從行動裝置上傳"|"從行動裝置上載"|"upload from mobile"|"upload from mobile device"|"upload from a mobile device"){
         return ActionKind::MobileUpload;
     }
     if ["文件和文件夹","文件或文件夹","文件/文件夹","files and folders","files or folders","files/folders","file or folder"]
@@ -59,35 +59,36 @@ fn inside_field(automation:&IUIAutomation,walker:&IUIAutomationTreeWalker,item:&
     Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),"选择控件层级超出限制"))
 }
 
-fn mobile_alternative(primary_kind:Option<SelectionKind>,action:&Action)->bool{
-    primary_kind==Some(SelectionKind::Files)&&!action.primary&&action.secondary_confirmation&&action.kind==ActionKind::MobileUpload
-}
-
 fn preserve(primary_kind:Option<SelectionKind>,actions:&[Action])->Option<Preservation>{
     if actions.iter().any(|action|action.primary&&action.dropdown){return Some(Preservation::ConfirmationDropdown);}
     if actions.iter().any(|action|action.kind==ActionKind::Mixed){return Some(Preservation::MixedSelection);}
     let files=primary_kind==Some(SelectionKind::Files)||actions.iter().any(|action|action.kind==ActionKind::Files);
     let folders=primary_kind==Some(SelectionKind::Folders)||actions.iter().any(|action|action.kind==ActionKind::Folders);
     if files&&folders{return Some(Preservation::MixedSelection);}
-    actions.iter().any(|action|!action.primary&&!mobile_alternative(primary_kind,action)
-        &&(action.secondary_confirmation||matches!(action.kind,ActionKind::Files|ActionKind::Folders)))
+    actions.iter().any(|action|!action.primary
+        && !(primary_kind==Some(SelectionKind::Files) && action.kind==ActionKind::MobileUpload)
+        && (action.secondary_confirmation||matches!(action.kind,ActionKind::Files|ActionKind::Folders)))
         .then_some(Preservation::AdditionalSelectionAction)
 }
 
 fn supported(kind:Option<SelectionKind>,actions:&[Action])->std::result::Result<bool,Preservation>{
-    preserve(kind,actions).map_or_else(||Ok(actions.iter().any(|action|mobile_alternative(kind,action))),Err)
+    if let Some(reason)=preserve(kind,actions){return Err(reason);}
+    Ok(kind==Some(SelectionKind::Files) && actions.iter().any(|a|!a.primary && a.kind==ActionKind::MobileUpload))
 }
 
 /// The original dialog remains the authority for every extra button and
 /// dropdown callback. Never synthesize an IDOK result for those contracts.
-pub(super) fn inspect(dialog:HWND,part:&Parts,kind:Option<SelectionKind>,automation:Option<&IUIAutomation>)->Result<bool,Preservation>{
-    let inspect=(||->windows::core::Result<Result<bool,Preservation>>{
+pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Option<&IUIAutomation>)->std::result::Result<bool,Preservation>{
+    let inspected=(||->windows::core::Result<std::result::Result<bool,Preservation>>{
         let primary=unsafe{GetDlgItem(Some(dialog),1)}?;
         let automation=automation.ok_or_else(||windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),"原窗口选择能力不可读取"))?;
         let root=unsafe{automation.ElementFromHandle(dialog)}?;
         let primary=unsafe{automation.ElementFromHandle(primary)}?;
         let primary_bounds=unsafe{primary.CurrentBoundingRectangle()}?;
         let cancel=unsafe{GetDlgItem(Some(dialog),2)}.and_then(|window|unsafe{automation.ElementFromHandle(window)})?;
+        let walker=unsafe{automation.ControlViewWalker()}?;
+        let mut fields=Vec::new();
+        for window in [part.name,part.types]{if !window.0.is_null(){fields.push(unsafe{automation.ElementFromHandle(field_root(window))}?);}}
         let expansion=unsafe{primary.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)}.ok()
             .map(|pattern|unsafe{pattern.CurrentExpandCollapseState()}).transpose()?;
         let primary_dropdown=has_dropdown(unsafe{primary.CurrentControlType()}?==UIA_SplitButtonControlTypeId,expansion.map(|state|state.0));
@@ -99,35 +100,25 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,kind:Option<SelectionKind>,automat
         let menu=unsafe{automation.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_MenuItemControlTypeId.0))}?;
         let condition=unsafe{automation.CreateOrCondition(&buttons,&split)}?;
         let condition=unsafe{automation.CreateOrCondition(&condition,&menu)}?;
-        // Read names and geometry in one UIA request instead of walking each
-        // toolbar and shell-view button's ancestors across process boundaries.
-        let cache=unsafe{automation.CreateCacheRequest()}?;
-        unsafe{cache.AddProperty(UIA_NamePropertyId)?;cache.AddProperty(UIA_BoundingRectanglePropertyId)?;}
-        let elements=unsafe{root.FindAllBuildCache(TreeScope_Descendants,&condition,&cache)}?;
+        let elements=unsafe{root.FindAll(TreeScope_Descendants,&condition)}?;
         let count=unsafe{elements.Length()}?;
         if !(0..=256).contains(&count){return Ok(Err(Preservation::InspectionUnavailable));}
-        let walker=unsafe{automation.ControlViewWalker()}?;
-        let mut fields=Vec::new();
-        for window in [part.name,part.types]{if !window.0.is_null(){fields.push(unsafe{automation.ElementFromHandle(field_root(window))}?);}}
         let mut actions=Vec::with_capacity(count as usize);
         for index in 0..count{
             let item=unsafe{elements.GetElement(index)}?;
-            let label=unsafe{item.CachedName()}?.to_string();
-            let kind=action_kind(&label);
-            let bounds=unsafe{item.CachedBoundingRectangle()}?;
-            let same_row=same_confirmation_row(primary_bounds,bounds);
-            if !same_row&&kind==ActionKind::Other{continue;}
+            if inside_field(automation,&walker,&item,&fields)?{continue;}
+            let label=unsafe{item.CurrentName()}?.to_string();
             let is_primary=unsafe{automation.CompareElements(&item,&primary)}?.as_bool();
             if unsafe{automation.CompareElements(&item,&cancel)}?.as_bool(){continue;}
-            if !is_primary&&inside_field(automation,&walker,&item,&fields)?{continue;}
-            actions.push(Action{kind,primary:is_primary,
-                secondary_confirmation:!is_primary&&same_row,
+            let bounds=unsafe{item.CurrentBoundingRectangle()}?;
+            actions.push(Action{kind:action_kind(&label),primary:is_primary,
+                secondary_confirmation:!is_primary&&same_confirmation_row(primary_bounds,bounds),
                 dropdown:is_primary&&primary_dropdown});
         }
         if !actions.iter().any(|action|action.primary){return Ok(Err(Preservation::InspectionUnavailable));}
-        Ok(supported(kind,&actions))
+        Ok(supported(Some(kind),&actions))
     })();
-    inspect.unwrap_or(Err(Preservation::InspectionUnavailable))
+    inspected.unwrap_or(Err(Preservation::InspectionUnavailable))
 }
 
 #[cfg(test)]mod tests{
@@ -174,12 +165,5 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,kind:Option<SelectionKind>,automat
         assert!(same_confirmation_row(first,RECT{left:80,top:400,right:180,bottom:430}));
         assert!(!same_confirmation_row(first,RECT{left:80,top:20,right:180,bottom:50}));
         assert!(!same_confirmation_row(RECT::default(),RECT::default()));
-    }
-    #[test]fn mobile_upload_can_be_reached_via_the_original_file_dialog(){
-        let mut mobile=action(" 从移动设备上传 ",false);mobile.secondary_confirmation=true;
-        assert!(mobile_alternative(Some(SelectionKind::Files),&mobile));
-        let actions=[action("Open",true),mobile];
-        assert_eq!(preserve(Some(SelectionKind::Files),&actions),None);
-        assert_eq!(preserve(Some(SelectionKind::Folders),&actions),Some(Preservation::AdditionalSelectionAction));
     }
 }

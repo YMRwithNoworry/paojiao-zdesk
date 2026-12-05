@@ -81,6 +81,28 @@ pub fn restore_view_layout(shell:&IShellView,state:&ShellViewState) {
 }
 
 impl ExplorerBrowserHost {
+    /// Visible columns of the current view and the DPI of their widths.
+    pub fn current_columns(&self)->Option<(Vec<ViewColumn>,u32)> {
+        let shell=unsafe {self.current_view()}.ok()?;
+        let captured=capture_columns(&shell);
+        (!captured.0.is_empty()).then_some(captured)
+    }
+    /// Shows the given column set unless the view already shows exactly it.
+    pub fn apply_folder_columns(&self,columns:&[ViewColumn],dpi:u32)->bool {
+        unsafe {self.current_view()}.is_ok_and(|shell|apply_columns(&shell,columns,dpi,true))
+    }
+    pub fn date_columns(&self)->Option<(bool,bool)> {
+        let manager = unsafe { self.current_view() }.ok()?.cast::<IColumnManager>().ok()?;
+        let keys = visible_column_keys(&manager)?;
+        Some((keys.contains(&super::commands::PKEY_MODIFIED),keys.contains(&super::commands::PKEY_CREATED)))
+    }
+    pub fn toggle_date_column(&self, created:bool)->windows::core::Result<()> {
+        let manager = unsafe { self.current_view()? }.cast::<IColumnManager>()?;
+        let key = if created {super::commands::PKEY_CREATED} else {super::commands::PKEY_MODIFIED};
+        let mut keys = visible_column_keys(&manager).ok_or_else(||windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
+        if keys.contains(&key) { keys.retain(|k| *k!=key); } else { keys.push(key); }
+        unsafe { manager.SetColumns(&keys) }
+    }
     pub fn select_children(&self,names:&[std::ffi::OsString])->windows::core::Result<()> {
         self.select_children_batch(names,true,&||true)
     }
@@ -266,31 +288,40 @@ fn read_grouping(view:&IFolderView2)->Option<(PROPERTYKEY,bool)> {
     else if status==HRESULT(0) {Some((key,if key==NULL_KEY {true}else{ascending.as_bool()}))}
     else {None}
 }
-fn restore_layout(shell:&IShellView,view:&IFolderView2,state:&ShellViewState) {
-    if !state.columns.is_empty() && state.columns.len()<=MAX_COLUMNS {
-        let target_dpi=view_dpi(shell);
-        let desired:Option<Vec<_>>=state.columns.iter().map(|column|
-            Some((super::folder_totals::column_key(shell,decode_key(&column.key)?),scaled_column_width(column.width,state.column_dpi,target_dpi)?))).collect();
-        if let (Some(desired),Ok(manager))=(desired,shell.cast::<IColumnManager>()) {
-            let keys:Vec<_>=desired.iter().map(|(key,_)|*key).collect();
-            let distinct=keys.iter().enumerate().all(|(index,key)|!keys[..index].contains(key));
-            // Unknown property/namespace state is left to the Shell defaults.
-            if distinct && keys.iter().all(|key|column_info(&manager,key).is_some()) {
-                if let Some(current)=visible_column_keys(&manager) {
-                    let order_ready=current==keys || unsafe {manager.SetColumns(&keys)}.is_ok();
-                    if order_ready {
-                        for (key,width) in desired {
-                            if column_info(&manager,&key).is_some_and(|info|info.uWidth!=width) {
-                                let info=CM_COLUMNINFO{cbSize:std::mem::size_of::<CM_COLUMNINFO>() as u32,
-                                    dwMask:CM_MASK_WIDTH.0 as u32,uWidth:width,..Default::default()};
-                                let _=unsafe {manager.SetColumnInfo(&key,&info)};
-                            }
-                        }
-                    }
-                }
+/// Applies a visible column set with widths. With `keep_matching`, a view that
+/// already shows exactly these columns keeps its own (remembered) widths.
+pub(super) fn apply_columns(shell:&IShellView,columns:&[ViewColumn],column_dpi:u32,keep_matching:bool)->bool {
+    if columns.is_empty() || columns.len()>MAX_COLUMNS {return false;}
+    let target_dpi=view_dpi(shell);
+    let desired:Option<Vec<_>>=columns.iter().map(|column|
+        Some((super::folder_totals::column_key(shell,decode_key(&column.key)?),scaled_column_width(column.width,column_dpi,target_dpi)?))).collect();
+    let (Some(desired),Ok(manager))=(desired,shell.cast::<IColumnManager>()) else {return false;};
+    let keys:Vec<_>=desired.iter().map(|(key,_)|*key).collect();
+    let distinct=keys.iter().enumerate().all(|(index,key)|!keys[..index].contains(key));
+    // Unknown property/namespace state is left to the Shell defaults.
+    if !distinct || !keys.iter().all(|key|column_info(&manager,key).is_some()) {return false;}
+    let Some(current)=visible_column_keys(&manager) else {return false;};
+    if keep_matching && current==keys {return true;}
+    let order_ready=current==keys || unsafe {manager.SetColumns(&keys)}.is_ok();
+    if order_ready {
+        for (key,width) in desired {
+            if column_info(&manager,&key).is_some_and(|info|info.uWidth!=width) {
+                let info=CM_COLUMNINFO{cbSize:std::mem::size_of::<CM_COLUMNINFO>() as u32,
+                    dwMask:CM_MASK_WIDTH.0 as u32,uWidth:width,..Default::default()};
+                let _=unsafe {manager.SetColumnInfo(&key,&info)};
             }
         }
     }
+    order_ready
+}
+/// Visible columns and widths of a view, with the DPI their widths belong to.
+pub fn capture_columns(shell:&IShellView)->(Vec<ViewColumn>,u32) {
+    let columns=layout_columns(shell);
+    let dpi=if columns.is_empty(){0}else{view_dpi(shell)};
+    (columns,dpi)
+}
+fn restore_layout(shell:&IShellView,view:&IFolderView2,state:&ShellViewState) {
+    apply_columns(shell,&state.columns,state.column_dpi,false);
     if let Some(group)=&state.grouping {
         let desired=match &group.key {Some(key)=>decode_key(key).map(|key|(super::folder_totals::sort_key(shell,key),group.ascending)),None=>Some((NULL_KEY,true))};
         if let (Some((key,ascending)),Some(current))=(desired,read_grouping(view)) {

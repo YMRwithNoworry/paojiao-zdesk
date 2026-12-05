@@ -25,30 +25,24 @@ dirs = "6"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-
-# Size-oriented code generation for Win32 integration. Search matching retains
-# the workspace release optimization level.
-[profile.release.package.zsdesk-windows]
-opt-level = "s"
-
-[profile.release.package.zsdesk-ui]
-opt-level = "s"
-
-[profile.release.package.zsui]
-opt-level = "s"
-
-# Keep the search engine at -O3. A single application codegen unit allows
-# the optimizer to share more code across the window and command handlers.
-[profile.release.package.zsdesk-app]
+# One LTO unit lets the linker drop code that thin LTO duplicated across units.
+lto = "fat"
 codegen-units = 1
 
-# Font shaping and rasterization are reused by the ZSUI painter.
-[profile.release.package.skrifa]
-opt-level = "s"
+# Size-oriented code generation for the Windows release. Win32/Shell glue and
+# drawing code are not throughput-bound; "z" keeps its per-function attribute
+# through LTO. Search scanning lives in zsdesk-app, which stays at "s"
+# ("z" there made a 1M-row name scan about 35% slower).
+[profile.release.package.zsdesk-windows]
+opt-level = "z"
 
-[profile.release.package.harfrust]
-opt-level = "s"
+[profile.release.package.zsdesk-ui]
+opt-level = "z"
 
-[profile.release.package.swash]
+[profile.release.package.zsui]
+opt-level = "z"
+
+# Share code across the application and optimize for offline distribution.
+[profile.release.package.zsdesk-app]
 opt-level = "s"
+codegen-units = 1

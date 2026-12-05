@@ -10,9 +10,9 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$OutputDir,
     [string]$RoutingDir,
-    [string]$RuntimeDir,
-    [string]$EverythingDir = $env:ZSDESK_EVERYTHING_DIR,
     [string]$InnoCompiler,
+    [string]$CompactCompiler,
+    [string]$CompactPython = "python",
     [string]$ListaryBuildRoot,
     [switch]$SkipBuild,
     [string]$BinaryPath
@@ -38,47 +38,6 @@ $definitions = @{
     themed = @{ Name='主题版'; Features=@('network','desktop','themed'); Network=$true; Desktop=$true; Themed=$true }
     'desktop-box' = @{ Name='桌面盒子独立版'; Features=@('desktop-box'); Network=$false; Desktop=$true; Themed=$false; DesktopOnly=$true }
 }
-if (-not $RuntimeDir) {
-    $candidates=@()
-    if ($env:VCToolsRedistDir) { $candidates+=Join-Path $env:VCToolsRedistDir 'x64' }
-    $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path -LiteralPath $vswhere) {
-        $installation=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if ($installation) {
-            $redistRoot=Join-Path $installation 'VC\Redist\MSVC'
-            if (Test-Path -LiteralPath $redistRoot) {
-                $candidates+=@(Get-ChildItem -LiteralPath $redistRoot -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64' })
-            }
-        }
-    }
-    foreach ($candidate in $candidates) {
-        if (-not (Test-Path -LiteralPath $candidate)) { continue }
-        $directory=Get-ChildItem -LiteralPath $candidate -Directory -Filter 'Microsoft.VC*.CRT' | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'msvcp140.dll') } | Select-Object -First 1
-        if ($directory) { $RuntimeDir=$directory.FullName; break }
-    }
-}
-if (-not $RuntimeDir) { throw 'Visual C++ x64 Redistributable files are required; supply -RuntimeDir from the Visual Studio Redist directory' }
-$RuntimeDir=[IO.Path]::GetFullPath($RuntimeDir)
-$runtimeFiles=@('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')
-foreach ($name in $runtimeFiles) { if (-not (Test-Path -LiteralPath (Join-Path $RuntimeDir $name) -PathType Leaf)) { throw "Redistributable file missing: $name" } }
-$enginePinPath=Join-Path $root 'packaging\engines\everything.json'
-$enginePin=Get-Content -LiteralPath $enginePinPath -Raw | ConvertFrom-Json -AsHashtable
-if($enginePin.schema -ne 'ZSDesk.EverythingPackage.v1' -or $enginePin.product -ne 'Everything' -or $enginePin.platform -ne 'windows-x64' -or $enginePin.edition -ne 'standard') { throw 'Everything package identity is invalid' }
-$engineFiles=@('Everything.exe','Everything.lng','License.txt')
-if(@($enginePin.files.Keys).Count -ne $engineFiles.Count -or @($enginePin.files.Keys | Where-Object { $_ -notin $engineFiles }).Count) { throw 'Unexpected Everything package member' }
-if(@($Editions | Where-Object { $_ -ne 'desktop-box' }).Count) {
-if(-not $EverythingDir) { throw 'Official Everything runtime files are required; supply -EverythingDir' }
-$EverythingDir=[IO.Path]::GetFullPath($EverythingDir)
-if((Get-Item -LiteralPath $EverythingDir).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Everything source must be a real directory' }
-if((Get-FileHash -LiteralPath (Join-Path $EverythingDir 'manifest.json')).Hash -ne (Get-FileHash -LiteralPath $enginePinPath).Hash) { throw 'Everything source manifest differs from the pinned manifest' }
-foreach($name in $engineFiles) {
-    $file=Get-Item -LiteralPath (Join-Path $EverythingDir $name)
-    $entry=$enginePin.files[$name]
-    if($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.PSIsContainer -or $file.Length -ne $entry.bytes -or (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant() -ne $entry.sha256) { throw "Everything source identity mismatch: $name" }
-}
-if((Get-Item -LiteralPath (Join-Path $EverythingDir 'Everything.exe')).VersionInfo.ProductVersion -ne $enginePin.version) { throw 'Everything resource version differs from its manifest' }
-if($enginePin.executable_sha256 -ne $enginePin.files['Everything.exe'].sha256) { throw 'Everything executable hash declaration differs' }
-}
 foreach ($path in @($WorkDir,$TargetDir,$OutputDir)) { [IO.Directory]::CreateDirectory($path) | Out-Null }
 $lock = [IO.File]::Open((Join-Path $TargetDir 'zsdesk-package.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 $env:CARGO_TARGET_DIR=$TargetDir
@@ -87,7 +46,7 @@ $env:CARGO_PROFILE_DEV_DEBUG='0'
 $env:CARGO_PROFILE_TEST_DEBUG='0'
 $env:CARGO_PROFILE_RELEASE_DEBUG='0'
 $zsui=Join-Path (Split-Path -Parent $root) 'zsui'
-$env:CARGO_ENCODED_RUSTFLAGS=@("--remap-path-prefix=$root=/src/zsdesk","--remap-path-prefix=$zsui=/src/zsui","--remap-path-prefix=$env:USERPROFILE=/user","--remap-path-prefix=$TargetDir=/target",'-C','link-arg=/PDBALTPATH:zsdesk.pdb') -join [char]31
+$env:CARGO_ENCODED_RUSTFLAGS=@("--remap-path-prefix=$root=/src/zsdesk","--remap-path-prefix=$zsui=/src/zsui","--remap-path-prefix=$env:USERPROFILE=/user","--remap-path-prefix=$TargetDir=/target",'-C','link-arg=/PDBALTPATH:zsdesk.pdb','-C','target-feature=+crt-static') -join [char]31
 $env:TEMP=Join-Path $WorkDir 'temp'
 $env:TMP=$env:TEMP
 [IO.Directory]::CreateDirectory($env:TEMP) | Out-Null
@@ -157,7 +116,7 @@ try {
             $flags += '--no-default-features'
             if ($definition.Features.Count) { $flags += @('--features',($definition.Features -join ',')) }
         }
-        $state=[ordered]@{project='ZSDesk';version=$version;edition=$edition;source=$root;target=$TargetDir;profile='release';features=$definition.Features;runtime_source=$RuntimeDir;everything_source=$EverythingDir;everything_version=$enginePin.version;pid=$PID;state='running';started=[DateTimeOffset]::Now.ToString('o')}
+        $state=[ordered]@{project='ZSDesk';version=$version;edition=$edition;source=$root;target=$TargetDir;profile='release';features=$definition.Features;pid=$PID;state='running';started=[DateTimeOffset]::Now.ToString('o')}
         Write-Json (Join-Path $WorkDir 'package-state.current.json') $state
         if (-not $SkipBuild) {
             & cargo @flags --message-format=json-render-diagnostics 1>(Join-Path $WorkDir "cargo.$edition.current.jsonl")
@@ -171,9 +130,6 @@ try {
         $windowHook=(Get-Content -LiteralPath (Join-Path $TargetDir 'release\ZSDeskWindowHook.name') -Raw).Trim()
         if($windowHook -notmatch '^ZSDeskWindowHook-[0-9a-f]{16}\.dll$'){throw 'Invalid window hook identity'}
         Copy-Item -LiteralPath (Join-Path $TargetDir "release\$windowHook") -Destination (Join-Path $stage $windowHook)
-        foreach ($runtime in $runtimeFiles) {
-            Copy-Item -LiteralPath (Join-Path $RuntimeDir $runtime) -Destination (Join-Path $stage $runtime)
-        }
         Copy-Item -LiteralPath (Join-Path $root 'packaging\licenses') -Destination (Join-Path $stage 'licenses') -Recurse
         Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
         Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $stage 'CHANGELOG.md')
@@ -189,12 +145,6 @@ try {
             }
             Copy-Item -LiteralPath (Join-Path $root 'native\listary\Prepare-Listary7.ps1') -Destination (Join-Path $listaryStage 'Prepare-Listary7.ps1')
             Copy-Item -LiteralPath (Join-Path $root 'native\listary\README.md') -Destination (Join-Path $listaryStage 'README.md')
-        }
-        if (-not $definition.DesktopOnly) {
-        $engineStage=Join-Path $stage 'engines\everything'
-        [IO.Directory]::CreateDirectory($engineStage) | Out-Null
-        foreach($file in $engineFiles) { Copy-Item -LiteralPath (Join-Path $EverythingDir $file) -Destination (Join-Path $engineStage $file) }
-        Copy-Item -LiteralPath $enginePinPath -Destination (Join-Path $engineStage 'manifest.json')
         }
         if ($RoutingDir -and -not $definition.DesktopOnly) {
             $routingFiles=@('ShellRoutingControl.exe','ZSDeskRevealRouter.dll','manifest.json','MinHook-LICENSE.txt')
@@ -221,8 +171,7 @@ try {
             '自带搜索使用共享的内存索引和本地快照；普通权限下遍历目录，管理员权限下使用只读 MFT 枚举。',
             '可用的 USN 日志用于增量更新；默认空闲 5 分钟保存快照并释放内存，再次搜索时恢复并补齐变更。',
             '开发和缓存目录内容默认不收录，可在搜索设置中开启；文件大小、修改时间索引和拼音首字母匹配默认关闭。',
-            'Everything 快速全盘索引需要兼容服务或管理员权限；未配置可用索引时会显示设置提示。',
-            'Everything 版权与完整许可位于 engines\everything\License.txt。')
+            '使用外部 Everything：在搜索设置中选择自己安装的 Everything.exe 后执行搜索。')
         }
         $readme+=@('配置目录菜单可为下次普通启动指定位置，空目录从初始设置开始。','portable.flag 使用程序旁 data 目录；--profile-dir 指定独立配置。','安装包与便携包不包含用户路径、桌面布局、搜索索引或系统接管记录。','源码与许可证：https://github.com/YMRwithNoworry/paojiao-zdesk')
         $readme -join "`r`n" | Set-Content -LiteralPath (Join-Path $stage '说明.txt') -Encoding utf8BOM
@@ -247,13 +196,13 @@ try {
             $relative=$file.FullName.Substring($stage.Length+1).Replace('\','/')
             $files[$relative]=[ordered]@{bytes=$file.Length;sha256=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
         }
-        $searchEngine=if($definition.DesktopOnly){$null}else{[ordered]@{product='Everything';version=$enginePin.version;manifest='engines/everything/manifest.json';manifest_sha256=(Get-FileHash -LiteralPath $enginePinPath).Hash.ToLowerInvariant()}}
-        $defaultSearchBackend=if($definition.DesktopOnly){$null}else{'everything'}
+        $defaultSearchBackend=if($definition.DesktopOnly){$null}else{'native_ntfs'}
         $searchBackends=@();if(-not $definition.DesktopOnly){$searchBackends=@('native_ntfs','everything')}
         $manifest=[ordered]@{product='ZSDesk';version=$version;edition=$edition;edition_name=$definition.Name;platform='windows-x64';features=$definition.Features;desktop_only=[bool]$definition.DesktopOnly;
-            search_engine=$searchEngine;search_default_backend=$defaultSearchBackend;search_backends=@($searchBackends);files=$files}
-        if ($updateFolder) { $manifest.update_folder=$updateFolder }
+            search_engine=$null;search_default_backend=$defaultSearchBackend;search_backends=@($searchBackends);files=$files}
+        $manifest.update_folder=$updateFolder
         Write-Json (Join-Path $stage 'manifest.json') $manifest
+        if(@($files.Keys | Where-Object { $_ -like 'engines/everything/*' -or [IO.Path]::GetFileName($_) -match '^Everything(32|64)?\.(exe|dll|lng)$' }).Count) {throw 'External search engine found in release payload'}
         Assert-Payload $stage $manifest
         $zip=Join-Path $WorkDir "$name.zip"
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -264,6 +213,16 @@ try {
             $arguments=@('/Qp',"/DSourceDir=$stage","/DOutputDir=$WorkDir","/DMyAppVersion=$version","/DEdition=$edition","/DEditionName=$($definition.Name)","/DHasDesktop=$([int]$definition.Desktop)",(Join-Path $root 'packaging\windows\zsdesk.iss'))
             & $InnoCompiler @arguments 1>(Join-Path $WorkDir "installer.$edition.current.log")
             if ($LASTEXITCODE -ne 0) { throw "Installer compiler failed for $edition" }
+        }
+        if ($edition -eq 'full' -and $CompactCompiler) {
+            $compactWork = Join-Path $WorkDir 'compact-installer'
+            & $CompactPython (Join-Path $root 'scripts\compact_offline.py') --payload $stage --work $compactWork --compiler $CompactCompiler
+            if ($LASTEXITCODE -ne 0) { throw 'Compact offline installer build failed' }
+            $compactName="$name-offline-setup.exe"
+            $compactDestination=Join-Path $OutputDir $compactName
+            Assert-ChildPath $compactDestination $OutputDir
+            if(Test-Path -LiteralPath $compactDestination){throw "Existing compact installer retained: $compactDestination"}
+            Move-Item -LiteralPath (Join-Path $compactWork $compactName) -Destination $compactDestination
         }
         # The completed payload moves only after its identity and every file hash pass.
         Assert-ChildPath $stage $WorkDir
@@ -286,6 +245,11 @@ try {
             }
         })
         if ($assets.Count -eq 2*$definitions.Count) {
+            $compactName="ZSDesk-$version-full-x64-offline-setup.exe"
+            $compact=Join-Path $OutputDir $compactName
+            if(Test-Path -LiteralPath $compact -PathType Leaf){
+                $assets+=@([ordered]@{name=$compactName;size=(Get-Item -LiteralPath $compact).Length;sha256=(Get-FileHash -LiteralPath $compact -Algorithm SHA256).Hash.ToLowerInvariant()})
+            }
             $encoding=[Text.UTF8Encoding]::new($false)
             $sums=@($assets|ForEach-Object { "$($_.sha256)  $($_.name)" })
             [IO.File]::WriteAllLines((Join-Path $OutputDir 'SHA256SUMS.txt'),[string[]]$sums,$encoding)

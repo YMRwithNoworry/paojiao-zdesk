@@ -28,14 +28,13 @@ pub fn apply_from_profile(profile:&Path){if let Ok(session)=crate::storage::load
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn default_preferences_use_the_windows_shell_presentation() {
-        let options = native(&ContextMenuPreferences::default());
-
-        assert!(options.modern);
-        assert!(!options.drawn);
-        assert!(options.native_first_page_apps.is_none());
-        assert!(options.hidden_verbs.is_empty());
+    fn only_explicit_quick_first_changes_the_first_page() {
+        for mode in [ContextMenuMode::Original,ContextMenuMode::Windows11,ContextMenuMode::DrawnWindows11] {
+            for quick_first in [false,true] {
+                let options=ContextMenuPreferences{mode,quick_first,..Default::default()};
+                assert_eq!(native(&options).quick_first,quick_first);
+            }
+        }
     }
 }
