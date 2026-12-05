@@ -89,7 +89,7 @@ fn selection_kind(accept:&str,file_controls:bool,folder_field:bool)->Option<Sele
     // caller may independently name its acceptance button Upload, Open or OK.
     // Conflicting directory/file evidence must leave the native dialog intact.
     if folder||folder_field{return (!file_controls).then_some(SelectionKind::Folders);}
-    if file_controls&&(open_label(&accept)||upload){return Some(SelectionKind::Files);}
+    if file_controls&&(open_label(&accept)||upload||matches!(accept.as_str(),"确定"|"ok")){return Some(SelectionKind::Files);}
     None
 }
 fn folder_field_label(automation:&IUIAutomation,name:HWND)->bool{
@@ -591,6 +591,10 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
         assert_eq!(selection_kind("Upload",true,false),Some(SelectionKind::Files));
         assert_eq!(selection_kind("上传(&U)",true,false),Some(SelectionKind::Files));
         assert_eq!(selection_kind("打开(&O)",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("确定",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("OK",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("确定",false,false),None);
+        assert_eq!(selection_kind("OK",true,true),None);
         for label in ["保存(&S)","Save","Save As","替换","Cancel",""]{for types in [false,true]{assert_eq!(selection_kind(label,types,true),None);}}
         for label in ["Upload","Open","确定","OK"]{assert_eq!(selection_kind(label,false,false),None);}
         for label in ["文件夹：","目录:","Folder:","&Folder:","文件夹(&F)："]{assert!(directory_label(label));}
