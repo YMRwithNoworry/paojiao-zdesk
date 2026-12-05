@@ -155,7 +155,7 @@ fn prepared_worker_queries_file_commands_without_display() -> Result<()> {
     let view=MenuViewContext{folder:Some(parent.clone()),..Default::default()};
     let mut options=ContextMenuOptions{drawn:true,..Default::default()};
     if let Ok(app)=std::env::var("ZSDESK_MENU_TEST_FIRST_PAGE_APP"){ options.native_first_page_apps=Some(vec![app]); }
-    let query=||->Result<(u32,bool,u64)> {
+    let query=||->Result<(u32,bool,u64,u64,bool)> {
         let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE","query-compact-catalog");
         let mut client=Client::spawn_with_context(owner.0,POINT::default(),vec![pidl(file.clone())?],Some(folder.clone()),options.clone(),MenuInterceptions::default(),Mode::More,false,None,view.clone())?;
         let (outcome,(bind,_))=complete_with_guard(&mut client,owner.0,&mut |invoke| !invoke)?;
@@ -166,9 +166,9 @@ fn prepared_worker_queries_file_commands_without_display() -> Result<()> {
             ensure!(!sharing.children.is_empty(),"sharing submenu lost its Shell commands");
         }
         fs::write(root.join("compact-catalog.json"),serde_json::to_vec_pretty(&status.catalog)?)?;
-        Ok((client.pid().context("worker PID")?,client.timing.reused_process,bind))
+        Ok((client.pid().context("worker PID")?,client.timing.reused_process,bind,status.populate_microseconds,status.reusable))
     };
-    let (_,cold_reused,cold_bind)=query()?;
+    let (_,cold_reused,cold_bind,cold_populate,_)=query()?;
     ensure!(!cold_reused,"unexpected worker before prewarm");
     prewarm::start(owner.0,parent,Some(folder.clone()),true,options.clone(),Some(view.clone()));
     let deadline=Instant::now()+Duration::from_secs(6);
@@ -176,10 +176,15 @@ fn prepared_worker_queries_file_commands_without_display() -> Result<()> {
         if let Some(pid)=idle_worker_diagnostics()[0]["pid"].as_u64(){break pid as u32;}
         ensure!(Instant::now()<deadline,"worker failed to prepare");pump(10);
     };
-    let (pid,reused,warm_bind)=query()?;
+    let warmup:serde_json::Value=serde_json::from_slice(&fs::read(root.join("workers").join("menu-prewarm.json"))?)?;
+    let warmup_populate=warmup["native_menu"]["last_public_populate_microseconds"].as_u64().unwrap_or(0);
+    ensure!(warmup_populate>0,"prepared worker did not query representative Shell menus");
+    let (pid,reused,warm_bind,warm_populate,warm_parked)=query()?;
     ensure!(reused&&pid==prepared,"prepared PID was discarded or replaced");
-    ensure!(idle_worker_diagnostics().as_array().is_some_and(Vec::is_empty),"drawn menu remained parked after use");
-    eprintln!("prepared_pid={pid} cold_bind_us={cold_bind} prepared_bind_us={warm_bind}");
+    ensure!(warm_populate<cold_populate,"Shell menu prewarm did not reduce population time: cold={cold_populate}us prepared={warm_populate}us");
+    let remains_idle=idle_worker_diagnostics().as_array().is_some_and(|workers|workers.iter().any(|worker|worker["pid"].as_u64()==Some(u64::from(pid))));
+    ensure!(remains_idle==warm_parked,"worker idle diagnostics did not match its completed state");
+    eprintln!("prepared_pid={pid} cold_bind_us={cold_bind} prepared_bind_us={warm_bind} cold_populate_us={cold_populate} prepared_populate_us={warm_populate} prewarm_populate_us={warmup_populate}");
     Ok(())
 }
 fn exercise(root:&Path,desktop_name:&str)->Result<serde_json::Value>{

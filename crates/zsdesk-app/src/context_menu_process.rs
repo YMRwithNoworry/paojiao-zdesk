@@ -988,15 +988,13 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             if effective.drawn { zsdesk_windows::shell::menu::prepare_drawn_runtime()?; }
             let legacy=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
             let warm_background=legacy && request.mode==Mode::PrepareBackground;
-            let warm_extensions=effective.drawn && effective.native_first_page_apps.as_ref().is_some_and(|apps|!apps.is_empty());
-            if request.folder.is_some() && (warm_background || warm_extensions) {
+            let warm_shell_handlers=effective.drawn || warm_background;
+            if request.folder.is_some() && warm_shell_handlers {
                 if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
                     background_view::prepare_folder(folder,&request,events)?;
-                    // The classic Windows 10 menu binds the real handlers on
-                    // every request; load them now so the first one is warm.
-                    if warm_background && !effective.drawn {
-                        let _=background_view::warm_extensions(window,folder,&request,events);
-                    }
+                    // Prime representative background, file, and folder
+                    // handlers on the parked STA before the first menu query.
+                    let _=background_view::warm_extensions(window,folder,&request,events);
                 }
             }
             return Ok(MenuOutcome::Dismissed);
