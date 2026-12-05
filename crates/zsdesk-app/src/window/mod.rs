@@ -1311,6 +1311,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }));
                 return LRESULT(accepted as isize);
             }
+            if data.dwData==crate::reveal::VERIFY_SHELL {
+                if data.lpData.is_null()||data.cbData>65536{return LRESULT(0);}
+                let bytes=unsafe{std::slice::from_raw_parts(data.lpData as*const u8,data.cbData as usize)};
+                let Ok((Some(ShellLocation::Shell{parsing_name:expected,..}),None))=serde_json::from_slice::<(Option<ShellLocation>,Option<String>)>(bytes)else{return LRESULT(0);};
+                let pointer=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*const Slot;
+                let accepted=!pointer.is_null()&&unsafe{&*pointer}.try_borrow().ok().is_some_and(|slot|slot.as_ref().is_some_and(|state|
+                    state.pending.is_none()&&state.queued.is_none()&&matches!(state.current_location(),ShellLocation::Shell{parsing_name,..} if crate::explorer_forwarder::same_shell_parsing_name(parsing_name,&expected))));
+                return LRESULT(accepted as isize);
+            }
             if data.dwData==crate::reveal::VERIFY_TAG {
                 if data.lpData.is_null()||data.cbData>1024*1024{return LRESULT(0);}
                 let bytes=unsafe{std::slice::from_raw_parts(data.lpData as*const u8,data.cbData as usize)};

@@ -79,7 +79,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         }
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("original accept label")?;
         ensure!(dialog_kind(window,&part,Some(&automation))==Some(SelectionKind::Files),"file upload was not recognized as files: {accept}");
-        let capabilities = capabilities::inspect(window,&part,SelectionKind::Files,Some(&automation));
+        let capabilities = inspect_after_settling(window,&part,SelectionKind::Files,&automation);
         ensure!(capabilities==Ok(false),"ordinary native file dialog was rejected: {capabilities:?}");
         let mut session=Session{source:guard::Identity::capture(window).context("source identity")?,name:part.name,types:part.types,kind:SelectionKind::Files,multiple:true,accept,token:1,picker:None,guard:None,early:None,worker:None,fallback:false};
         if !cancelled{if let Some(executable)=std::env::var_os("ZSDESK_GUARD_TEST_EXE"){
@@ -119,7 +119,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
             }thread::sleep(Duration::from_millis(30));
         };
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("folder accept label")?;
-        let capabilities = capabilities::inspect(window,&part,SelectionKind::Folders,Some(&automation));
+        let capabilities = inspect_after_settling(window,&part,SelectionKind::Folders,&automation);
         ensure!(capabilities==Ok(false),"ordinary native folder dialog was rejected: {capabilities:?}");
         let mut session=Session{source:guard::Identity::capture(window).context("folder source identity")?,name:part.name,types:HWND::default(),kind:SelectionKind::Folders,multiple:false,accept,token:2,picker:None,guard:None,early:None,worker:None,fallback:false};
         if cancelled{session.finish(Outcome::Cancelled)?;}else{
@@ -134,6 +134,14 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
     }
     let mut foreground=0;unsafe{GetWindowThreadProcessId(GetForegroundWindow(),Some(&mut foreground));}ensure!(foreground!=std::process::id(),"test became the foreground application");
     Ok(serde_json::json!({"original_dialog_received_files":true,"original_folder_dialog_received_directory":true,"browser_style_upload_folder_contract":true,"accelerator_and_custom_accept_labels":true,"file_and_folder_modes_distinct":true,"wrong_kind_rejected":true,"unicode_multiple_paths":true,"type_filter_preserved":true,"cancel_propagated":true,"off_retains_native_dialog":true,"offscreen_no_input":true,"owned_windows_destroyed":true}))
+}
+fn inspect_after_settling(dialog:HWND,part:&Parts,kind:SelectionKind,automation:&IUIAutomation)->std::result::Result<bool,capabilities::Preservation>{
+    let deadline=Instant::now()+Duration::from_millis(INSPECTION_GRACE.as_millis() as u64);
+    loop{
+        let result=capabilities::inspect(dialog,part,kind,Some(automation));
+        if !matches!(result,Err(capabilities::Preservation::InspectionUnavailable))||Instant::now()>=deadline{return result;}
+        thread::sleep(Duration::from_millis(30));
+    }
 }
 #[test]
 #[ignore="Owned offscreen IFileOpenDialog result contract without input injection"]

@@ -106,23 +106,36 @@ impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
 struct Snapshot{window:HWND,pid:u32,folder:PathBuf,selected:Vec<PathBuf>,browser:IWebBrowser2,this_pc:bool}
 impl Snapshot{
     fn namespace(&self)->Option<zsdesk_core::model::explorer::ShellLocation>{
+        if !self.selected.is_empty(){return None;}
         use zsdesk_core::model::explorer::ShellLocation;
         if self.this_pc { return Some(ShellLocation::ThisPc); }
-        zsdesk_windows::shell::is_recycle_bin_name(&self.folder.to_string_lossy()).then(||ShellLocation::Shell {
-            parsing_name:"shell:RecycleBinFolder".into(), title:zsdesk_core::i18n::text("回收站").into(), pidl:None
-        })
+        shell_namespace(&self.folder.to_string_lossy())
     }
     fn open_tag(&self)->usize{
         if self.namespace().is_some() {crate::instance::OPEN_MAGIC} else {crate::reveal::COPYDATA_TAG}
     }
     fn verification<'a>(&self, bytes:&'a [u8])->(usize,&'a [u8]){
         if self.this_pc { (crate::reveal::VERIFY_THIS_PC,&[]) }
-        else if self.namespace().is_some() { (crate::reveal::VERIFY_RECYCLE_BIN,&[]) }
+        else if self.namespace().is_some_and(|location|matches!(location, zsdesk_core::model::explorer::ShellLocation::Shell{ref parsing_name,..} if zsdesk_windows::shell::is_recycle_bin_name(parsing_name))) { (crate::reveal::VERIFY_RECYCLE_BIN,&[]) }
+        else if self.namespace().is_some() { (crate::reveal::VERIFY_SHELL,bytes) }
         else { (crate::reveal::VERIFY_TAG,bytes) }
     }
     fn same_location(&self,other:&Self)->bool{self.window==other.window&&self.pid==other.pid&&self.this_pc==other.this_pc&&same_path(&self.folder,&other.folder)}
     fn equivalent(&self,other:&Self)->bool{self.window==other.window&&self.pid==other.pid&&self.this_pc==other.this_pc&&same_path(&self.folder,&other.folder)
         && self.selected.len()==other.selected.len()&&self.selected.iter().all(|a|other.selected.iter().any(|b|same_path(a,b)))}
+}
+fn shell_namespace(parsing_name:&str)->Option<zsdesk_core::model::explorer::ShellLocation>{
+    use zsdesk_core::model::explorer::ShellLocation;
+    if zsdesk_windows::shell::is_recycle_bin_name(parsing_name){
+        return Some(ShellLocation::Shell{parsing_name:"shell:RecycleBinFolder".into(),title:zsdesk_core::i18n::text("回收站").into(),pidl:None});
+    }
+    let is_parsing_name=parsing_name.get(..6).is_some_and(|prefix|prefix.eq_ignore_ascii_case("shell:"))
+        || parsing_name.starts_with("::{");
+    is_parsing_name.then(||ShellLocation::Shell{parsing_name:parsing_name.into(),title:zsdesk_core::i18n::text("系统位置").into(),pidl:None})
+}
+pub(crate) fn same_shell_parsing_name(current:&str,expected:&str)->bool{
+    fn without_prefix(value:&str)->&str{value.get(..6).filter(|prefix|prefix.eq_ignore_ascii_case("shell:")).map_or(value,|_|&value[6..])}
+    without_prefix(current).eq_ignore_ascii_case(without_prefix(expected))
 }
 struct Snapshots{views:Vec<Snapshot>,multiple:HashSet<isize>}
 fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Result<Snapshot>{
@@ -464,6 +477,15 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
 
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]fn shell_namespace_locations_forward_without_reclassifying_filesystem_paths(){
+        use zsdesk_core::model::explorer::ShellLocation;
+        assert!(matches!(shell_namespace("shell:NetworkPlacesFolder"),Some(ShellLocation::Shell{parsing_name,title,..}) if parsing_name=="shell:NetworkPlacesFolder"&&title==zsdesk_core::i18n::text("系统位置")));
+        assert!(matches!(shell_namespace("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),Some(ShellLocation::Shell{..})));
+        assert!(matches!(shell_namespace("::{645FF040-5081-101B-9F08-00AA002F954E}"),Some(ShellLocation::Shell{parsing_name,..}) if parsing_name=="shell:RecycleBinFolder"));
+        assert!(shell_namespace(r"C:\Users\me\Documents").is_none());
+        assert!(same_shell_parsing_name("::{679F85CB-0220-4080-B29B-5540CC05AAB6}","shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"));
+        assert!(!same_shell_parsing_name("shell:NetworkPlacesFolder","shell:Libraries"));
+    }
     #[test]fn existing_windows_are_admitted_in_order_without_exceeding_guard_capacity(){
         let windows=(1..=20).map(|value|HWND(value as*mut _)).collect::<VecDeque<_>>();
         let mut pending=windows.clone();let mut handled=Vec::new();
