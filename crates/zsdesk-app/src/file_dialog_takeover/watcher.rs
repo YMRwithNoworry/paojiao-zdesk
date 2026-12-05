@@ -133,7 +133,14 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
         if let Some(watcher)=slot.as_mut(){
             watcher.observe(source);
             let key = source.0 as isize;
-            if let Some(candidate) = watcher.pending.get(&key).copied() {
+            let current=now();
+            let candidate=watcher.pending.get_mut(&key).and_then(|candidate|{
+                if current>=candidate.next_check {
+                    candidate.next_check=current.saturating_add(CANDIDATE_RETRY_MS);
+                    Some(*candidate)
+                }else{None}
+            });
+            if let Some(candidate) = candidate {
                 watcher.prepare(key, &candidate);
             }
             true
