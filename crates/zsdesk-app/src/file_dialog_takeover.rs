@@ -74,7 +74,8 @@ fn parts(dialog:HWND)->Parts{
 }
 fn open_label(value:&str)->bool{let value=control_label(value);
     if value.contains("文件夹")||value.contains("folder"){return false;}
-    value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")}
+    value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")
+        ||value.starts_with("choose file")||value.starts_with("browse")||value.starts_with("attach")}
 fn qq_upload_signature(native:bool,title:Option<&str>,accept:&str)->bool{
     native&&control_label(accept)=="确认"&&title.is_some_and(|title|control_label(title)=="请选择")
 }
@@ -89,7 +90,8 @@ fn selection_kind(accept:&str,file_controls:bool,folder_field:bool)->Option<Sele
     // caller may independently name its acceptance button Upload, Open or OK.
     // Conflicting directory/file evidence must leave the native dialog intact.
     if folder||folder_field{return (!file_controls).then_some(SelectionKind::Folders);}
-    if file_controls&&(open_label(&accept)||upload||matches!(accept.as_str(),"确定"|"ok")){return Some(SelectionKind::Files);}
+    let confirm=matches!(accept.as_str(),"确定"|"ok"|"确认"|"confirm");
+    if file_controls&&(open_label(&accept)||upload||confirm){return Some(SelectionKind::Files);}
     None
 }
 fn folder_field_label(automation:&IUIAutomation,name:HWND)->bool{
@@ -282,7 +284,6 @@ impl Drop for Session{fn drop(&mut self){self.restore();if self.worker.as_ref().
 pub struct Bridge{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>}
 impl Bridge{
     pub fn start(profile:&Path)->Result<Option<Self>>{
-        if crate::edition::DESKTOP_ONLY{return Ok(None);}
         let profile=profile.to_path_buf();let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let worker=thread::Builder::new().name("zsdesk-file-dialogs".into()).spawn(move||{let _=run(&profile,&signal);})?;
         Ok(Some(Self{stop,worker:Some(worker)}))
@@ -300,15 +301,15 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     let mut watcher:Option<watcher::Connection>=None;let mut enabled=false;let mut returning=HashMap::<u64,PendingReturn>::new();
     let mut refresh=Instant::now()-Duration::from_secs(3);let mut last_error=None::<String>;let mut previous=String::new();let mut completed=0u64;
     let mut last_kind=None::<&'static str>;let mut last_confirmation=None::<&'static str>;
-    let mut preserved_native=0u64;let mut last_preservation=None::<&'static str>;
+    let mut preserved_native=0u64;let mut last_preservation=None::<&'static str>;let mut last_candidate=None::<watcher::Signature>;
     while !stop.load(Ordering::Acquire){
         if refresh.elapsed()>=Duration::from_secs(1){
-            enabled=crate::storage::load(profile).is_ok_and(|session|session.ui.file_dialog_takeover);refresh=Instant::now();
+            enabled=crate::storage::load_or_default(profile).is_ok_and(|session|session.ui.file_dialog_takeover);refresh=Instant::now();
             if watcher.as_mut().is_some_and(watcher::Connection::exited){watcher.take();preparing.clear();}
             if enabled&&watcher.is_none(){match watcher::Connection::spawn(){Ok(value)=>watcher=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if let Some(watcher)=&watcher{let _=watcher.enable(enabled);let _=watcher.heartbeat();}
             if enabled&&automation.is_none(){match dialog_automation(){Ok(value)=>automation=Some(value),Err(error)=>last_error=Some(error.to_string())}}
-            if !enabled{automation=None;preparing.clear();contracts.clear();}
+            if !enabled{automation=None;preparing.clear();contracts.clear();last_candidate=None;}
         }
         for event in rx.try_iter(){match event{
             Event::Ready{token,window}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
@@ -423,6 +424,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         let since = *entry.unrecognized_since.get_or_insert(now);
                         if since.elapsed() >= UNRECOGNIZED_RELEASE {
                             trace(format!("TRACE unrecognized-dialog token={token}"));
+                            last_candidate=Some(watcher::signature(dialog,source.pid));
                             contracts.remove(&token);
                             drop(preparing.remove(index));
                             preserved_native += 1;
@@ -470,7 +472,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     let options=Options{owner,token,title:kind.title().into(),initial,multiple,kind,initial_name,types,filter,events:tx.clone()};
                     let config=profile.to_path_buf();let report=tx.clone();
                     let worker=thread::Builder::new().name("zsdesk-picker-window".into()).spawn(move||{
-                        let result=std::panic::catch_unwind(||crate::storage::load(&config).and_then(|session|crate::window::picker::run(session,config,options)))
+                        let result=std::panic::catch_unwind(||crate::storage::load_or_default(&config).and_then(|session|crate::window::picker::run(session,config,options)))
                             .map_err(|_|"文件选择窗口异常退出".to_owned()).and_then(|result|result.map_err(|error|format!("{error:#}")));
                         let _=report.send(Event::Finished{token,result});
                     })?;
@@ -480,7 +482,8 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             }
         }
         DIALOG_BUSY.store(!sessions.is_empty()||!returning.is_empty()||!preparing.is_empty(),std::sync::atomic::Ordering::Release);
-        let status=serde_json::json!({"pid":std::process::id(),"enabled":enabled,"active_pickers":sessions.len(),"awaiting_caller":returning.len(),"last_kind":last_kind,"last_confirmation":last_confirmation,"completed":completed,"last_error":last_error,"early_masking":watcher.is_some(),"preserved_native":preserved_native,"last_preservation":last_preservation}).to_string();
+        if let Some(watcher)=&watcher{if let Some(signature)=watcher.latest_observation(){last_candidate=Some(signature);}}
+        let status=serde_json::json!({"pid":std::process::id(),"enabled":enabled,"active_pickers":sessions.len(),"awaiting_caller":returning.len(),"last_kind":last_kind,"last_confirmation":last_confirmation,"completed":completed,"last_error":last_error,"early_masking":watcher.is_some(),"preserved_native":preserved_native,"last_preservation":last_preservation,"last_candidate":last_candidate}).to_string();
         if status!=previous{let _=crate::quick_search::control::atomic_write(&profile.with_file_name("file-dialog-takeover-status.json"),status.as_bytes());previous=status;}
         thread::sleep(Duration::from_millis(10));
     }
@@ -572,19 +575,21 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             assert!(!inspection_retry(reason,start,start),"definite caller contracts must never be retried into a takeover");
         }
     }
-    #[test]fn only_open_dialogs_are_admitted(){for value in ["打开(&O)","Open","选择文件"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
-    #[test]fn qq_native_upload_confirm_is_admitted_only_for_its_file_picker(){
+    #[test]fn only_file_open_actions_are_admitted(){for value in ["打开(&O)","Open","选择文件","Choose file","Browse...","Attach"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Confirm","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
+    #[test]fn confirm_actions_require_a_native_file_list_contract(){
         assert!(qq_upload_signature(true,Some("请选择"),"确认"));
         assert!(!qq_upload_signature(false,Some("请选择"),"确认"));
         assert!(!qq_upload_signature(true,Some("选择文件夹"),"确认"));
         assert!(!qq_upload_signature(true,Some("请选择"),"打开(&O)"));
-        assert_eq!(selection_kind("确认",true,false),None);
+        assert_eq!(selection_kind("确认",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("Confirm",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("确认",false,false),None);
     }
     #[test]fn folder_selection_requires_an_explicit_folder_contract(){
         for label in ["选择文件夹","选择此文件夹","Select Folder","Choose directory"]{
             assert_eq!(selection_kind(label,false,false),Some(SelectionKind::Folders));assert_eq!(selection_kind(label,true,false),None);
         }
-        for label in ["Upload","上传","上传(&U)","Upload (&U)","打开(&O)","Open","确定","OK","添加到项目"]{
+        for label in ["Upload","上传","上传(&U)","Upload (&U)","打开(&O)","Open","确定","OK","确认","Confirm","Choose file","Browse...","Attach","添加到项目"]{
             assert_eq!(selection_kind(label,false,true),Some(SelectionKind::Folders),"{label}");
             assert_eq!(selection_kind(label,true,true),None,"conflicting folder and file controls: {label}");
         }
@@ -593,6 +598,8 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
         assert_eq!(selection_kind("打开(&O)",true,false),Some(SelectionKind::Files));
         assert_eq!(selection_kind("确定",true,false),Some(SelectionKind::Files));
         assert_eq!(selection_kind("OK",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("Choose files",true,false),Some(SelectionKind::Files));
+        assert_eq!(selection_kind("Browse...",true,false),Some(SelectionKind::Files));
         assert_eq!(selection_kind("确定",false,false),None);
         assert_eq!(selection_kind("OK",true,true),None);
         for label in ["保存(&S)","Save","Save As","替换","Cancel",""]{for types in [false,true]{assert_eq!(selection_kind(label,types,true),None);}}

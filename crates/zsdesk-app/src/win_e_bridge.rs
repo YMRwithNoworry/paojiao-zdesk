@@ -333,20 +333,12 @@ impl Bridge {
                             let mask_ready=match request{Ok(Request::Launch(ready))=>ready,_=>unreachable!()};
                             let result = if !wait_for_mask(&mask_ready,Duration::from_millis(250)){
                                 Err(anyhow::anyhow!("Win+E 按键状态未就绪，已保留系统打开方式"))
-                            } else if active {
-                                crate::quick_search::spawn_utility(&profile, "--win-e")
                             } else {
-                                crate::app::open_original_explorer("shell:MyComputerFolder".into())
-                                    .map_err(Into::into)
+                                crate::quick_search::spawn_utility(&profile, "--win-e")
                             };
                             launches += 1;
                             launch_ok = Some(result.is_ok());
                             last_error = result.err().map(|error| format!("{error:#}"));
-                            if last_error.is_some() && active {
-                                let _ = crate::app::open_original_explorer(
-                                    "shell:MyComputerFolder".into(),
-                                );
-                            }
                         }
                         if changed || launch {
                             write_status(

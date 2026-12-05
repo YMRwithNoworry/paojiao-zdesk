@@ -87,11 +87,8 @@ pub fn run() -> Result<()> {
         if result == -1 { bail!("Win+E 后台消息循环失败"); }
         if result == 0 || message.message == WM_QUIT { break; }
         if message.message == OPEN_THIS_PC {
-            let launched = std::env::current_exe().ok()
-                .and_then(|exe| std::process::Command::new(exe).arg("shell:MyComputerFolder").spawn().ok())
-                .is_some();
-            if !launched {
-                let _ = std::process::Command::new("explorer.exe").arg("shell:MyComputerFolder").spawn();
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--win-e").spawn();
             }
         } else {
             let _ = unsafe { TranslateMessage(&message) };

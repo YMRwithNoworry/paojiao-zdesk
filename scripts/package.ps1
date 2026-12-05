@@ -159,7 +159,7 @@ try {
             '≡ → 布局、标签页、预览与操作、搜索：界面与搜索选项。',
             '≡ → 右键菜单：选择菜单样式和显示的命令。',
             '≡ → 系统集成：文件夹默认打开方式。')
-        if ($definition.DesktopOnly) {$readme=@("ZSDesk $version 桌面盒子独立版 — Windows x64",'','运行 ZSDesk.exe 启动桌面格子。','支持文件夹映射、格子标签页、拖放整理、预览、主题与独立登录启动。','配置目录：%APPDATA%\ZSDesk-DesktopBox；与文件管理版和主题版分别保存。','外部文件夹使用系统资源管理器打开。','此版本不包含文件管理主窗口、全盘搜索和文件夹接管。')}
+        if ($definition.DesktopOnly) {$readme=@("ZSDesk $version 桌面盒子独立版 — Windows x64",'','运行 ZSDesk.exe 启动桌面格子；从格子打开的文件夹会在 ZSDesk 文件窗口显示。','支持文件夹映射、格子标签页、拖放整理、预览、主题与独立登录启动。','配置目录：%APPDATA%\ZSDesk-DesktopBox；与文件管理版和主题版分别保存。','右键桌面格子或托盘 → 系统集成，可配置文件夹默认打开、Win+E、系统浏览窗口和文件选择窗口接管。')}
         if ($RoutingDir -and -not $definition.DesktopOnly) { $readme += '≡ → 系统集成 → 文件位置转发：选择应用并接入文件定位。' }
         if ($definition.Desktop -and -not $definition.DesktopOnly) { $readme += @('','桌面格子：ZSDesk.exe --desktop，或从主菜单启动。','支持文件夹映射、腾讯布局导入、悬停展开、分组和屏幕布局。') }
         if ($definition.Network) { $readme += @('','支持 SMB/UNC、系统 FTP；SFTP/SSH 地址需要 SSHFS-Win/WinFsp。') }
@@ -185,7 +185,7 @@ try {
             'Use portable.flag for a data folder beside the program, or --profile-dir for a separate configuration.',
             'Source and licenses: https://github.com/YMRwithNoworry/paojiao-zdesk')
         if($definition.DesktopOnly){$english=@("ZSDesk $version Desktop Box — Windows x64",'',
-            'Run ZSDesk.exe to start desktop fences. This edition does not include the file manager or search.',
+            'Run ZSDesk.exe to start desktop fences. Folders opened from a fence appear in a ZSDesk file window. Use the fence or tray menu to configure folder opening, Win+E, system browser and file picker takeover. This edition does not include search.',
             'The interface follows the Windows display language, using English on non-Chinese systems.',
             'Settings: %APPDATA%\ZSDesk-DesktopBox. Files and folders remain in their original locations.',
             'Source and licenses: https://github.com/YMRwithNoworry/paojiao-zdesk')}

@@ -67,6 +67,10 @@ pub fn load(path: &Path) -> Result<ExplorerSession> {
     Ok(session)
 }
 
+pub fn load_or_default(path: &Path) -> Result<ExplorerSession> {
+    if path.try_exists()? { load(path) } else { Ok(default_session()) }
+}
+
 pub fn default_session() -> ExplorerSession {
     let mut session = ExplorerSession::default();
     session.ui.search_backend_configured=true;

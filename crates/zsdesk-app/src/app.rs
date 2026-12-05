@@ -201,13 +201,6 @@ pub(crate) fn window_command_line_fits(executable:&std::path::Path,args:&[OsStri
     total<=32767
 }
 
-/// Target of a `--shell-open` launch, so `main` can fall back to Explorer.
-pub fn shell_open_target() -> Option<OsString> {
-    let mut args = std::env::args_os().skip_while(|a| a != "--shell-open");
-    args.next()?;
-    args.next()
-}
-
 /// Used before parsing succeeds so malformed background commands never show UI.
 pub fn is_import_cli() -> bool {
     std::env::args_os().skip(1).any(|arg| arg == "--import-tencent" || arg == "--import-report" || arg == "--apply-import" || arg == "--diagnostics" || arg == "--diagnostics-main" || arg == "--build-info" || arg == "--active-folder" || arg == "--uninstall-integration" || arg == "--routing-apply" || arg == "--win-e-agent" || arg == "--win-e-agent-stop"
@@ -215,17 +208,6 @@ pub fn is_import_cli() -> bool {
 }
 
 pub fn is_background_mode() -> bool { std::env::args_os().any(|arg| arg == "--background" || arg=="--window-background") }
-pub fn is_win_e() -> bool { std::env::args_os().skip(1).any(|arg| arg == "--win-e") }
-
-pub fn open_original_explorer(target:OsString)->std::io::Result<()> {
-    use std::os::windows::ffi::OsStringExt;
-    let mut directory=vec![0u16;32768];
-    let length=unsafe {windows::Win32::System::SystemInformation::GetWindowsDirectoryW(Some(&mut directory))} as usize;
-    if length==0 || length>=directory.len(){return Err(std::io::Error::last_os_error());}
-    let executable=PathBuf::from(OsString::from_wide(&directory[..length])).join("explorer.exe");
-    std::process::Command::new(executable).arg(target).spawn().map(|_|())
-}
-
 pub fn run() -> Result<()> {
     run_arguments(std::env::args_os().skip(1).collect(),false)
 }
@@ -247,11 +229,13 @@ fn edition_arguments(mut args:Vec<OsString>)->Result<Vec<OsString>>{
     if !crate::edition::DESKTOP_ONLY{return Ok(args);}
     let options=parse(args.iter().cloned())?;
     if options.uninstall_integration{return Ok(args);}
-    if options.integration_enable||options.integration_refresh||options.routing_apply||options.win_e||options.focus_search||options.diagnostics_main.is_some()
-        ||options.new_window||options.target.is_some()||options.select||matches!(options.mode,Mode::QuickSearch(_)){
-        bail!("桌面盒子独立版仅提供桌面格子；文件管理与搜索请使用 ZSDesk 文件管理版本");
+    if options.integration_refresh||options.routing_apply||options.focus_search||options.diagnostics_main.is_some()
+        ||matches!(options.mode,Mode::QuickSearch(action) if action!=crate::quick_search::Action::Resident){
+        bail!("桌面盒子独立版仅提供桌面格子与后台文件窗口接管");
     }
-    if options.mode==Mode::Explorer{args.push("--desktop".into());}
+    if options.integration_enable{return Ok(args);}
+    let opens_file_window=options.win_e||options.new_window||options.shell_open||options.target.is_some()||options.select||options.window_location.is_some();
+    if options.mode==Mode::Explorer&&!opens_file_window{args.push("--desktop".into());}
     Ok(args)
 }
 pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
@@ -330,7 +314,7 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
         Mode::QuickSearch(action) => return crate::quick_search::run(config, action),
         Mode::Explorer => {}
     }
-    let mut requested = opts.window_location;
+    let mut requested = if opts.win_e { Some(ShellLocation::ThisPc) } else { opts.window_location };
     let mut selection = None;
     if let Some(argument) = opts.target {
         let text = argument.to_string_lossy();
@@ -443,12 +427,19 @@ mod tests {
             assert_eq!(crate::edition::key(),"desktop-box");assert_eq!(crate::edition::profile_name(),"ZSDesk-DesktopBox");
             assert!(!crate::edition::NETWORK&&!crate::edition::THEMED);
             assert_ne!(crate::edition::desktop_startup_value(),"ZSDesk.Desktop");
-            for argument in ["--focus-search","--win-e","--integration-enable","--background",r"E:\folder"]{assert!(edition_arguments(vec![argument.into()]).is_err());}
+            for argument in ["--focus-search","--integration-refresh"]{assert!(edition_arguments(vec![argument.into()]).is_err());}
+            assert_eq!(edition_arguments(vec!["--integration-enable".into()]).unwrap(),vec![OsString::from("--integration-enable")]);
+            for argument in ["--background","--window-background"]{
+                assert!(matches!(parse(edition_arguments(vec![argument.into()]).unwrap()).unwrap().mode,Mode::QuickSearch(crate::quick_search::Action::Resident)));
+            }
+            assert!(matches!(parse(edition_arguments(vec!["--win-e".into()]).unwrap()).unwrap().mode,Mode::Explorer));
+            assert_eq!(parse(edition_arguments(vec![r"E:\folder".into()]).unwrap()).unwrap().target,Some(r"E:\folder".into()));
         }else{assert!(edition_arguments(vec![]).unwrap().is_empty());}
     }
     #[test] fn win_e_starts_the_manager_without_a_synthetic_folder() {
         let options=parse(["--win-e"].map(OsString::from)).unwrap();
         assert!(options.win_e && options.target.is_none() && options.mode==Mode::Explorer);
+        assert_eq!(prepare_window_session(None,Some(ShellLocation::ThisPc),false).tabs[0].current(),&ShellLocation::ThisPc);
         for args in [["--win-e","--desktop"],["--win-e","--background"],["--win-e","--integration-refresh"]] {assert!(parse(args.map(OsString::from)).is_err());}
     }
     #[test]

@@ -2429,7 +2429,7 @@ impl DesktopHost {
             rules.push(entry(zsdesk_core::i18n::text("收取未分类项目"), "catch-all", true, fence.catch_all));
             items.push(submenu(zsdesk_core::i18n::text("自动收取"), rules));
         } else {
-            items.push(entry(if crate::edition::DESKTOP_ONLY{zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-explorer", true, false));
+            items.push(entry(zsdesk_core::i18n::text("在 ZSDesk 中打开"), "open-explorer", true, false));
             items.push(entry(zsdesk_core::i18n::text("返回上一级"), "browse-up", fence.browse.is_some(), false));
             items.push(entry(zsdesk_core::i18n::text("更改映射的文件夹…"), "change-folder", true, false));
             items.push(entry(zsdesk_core::i18n::text("刷新"), "refresh", true, false));
@@ -2449,7 +2449,7 @@ impl DesktopHost {
             let label = if opacity >= 100 { zsdesk_core::i18n::text("不透明").to_string() } else { zsdesk_core::tr_format!("透明度 {}%", 100 - u32::from(opacity)) };
             entry(&label, &format!("opacity-{opacity}"), true, s.opacity == opacity)
         };
-        vec![
+        let mut items=vec![
             zsdesk_ui::menus::language_menu(crate::storage::load(&self.explorer_config).map(|s|s.ui.language).unwrap_or_default()),
             submenu(zsdesk_core::i18n::text("配置目录"),vec![
                 entry(zsdesk_core::i18n::text("选择默认配置目录…"),"profile-folder",true,false),
@@ -2482,9 +2482,26 @@ impl DesktopHost {
             // in its settings menu, so the two can be chosen independently.
             entry(zsdesk_core::i18n::text("登录 Windows 时启动桌面格子"), "autostart", true, autostart),
             MenuItemSpec::Separator,
-            entry(if crate::edition::DESKTOP_ONLY{zsdesk_core::i18n::text("打开系统资源管理器")}else{zsdesk_core::i18n::text("打开 ZSDesk 文件管理器")}, "open-zsdesk", true, false),
+            entry(zsdesk_core::i18n::text("打开 ZSDesk 文件管理器"), "open-zsdesk", true, false),
             entry(zsdesk_core::i18n::text("退出桌面格子"), "quit", true, false),
-        ]
+        ];
+        if crate::edition::DESKTOP_ONLY {
+            let session=crate::storage::load_or_default(&self.explorer_config).unwrap_or_else(|_|crate::storage::default_session());
+            let integration=zsdesk_windows::integration::current();
+            let forward=if integration==zsdesk_windows::integration::Integration::Default{
+                session.ui.forward_unhandled_windows
+            }else{session.ui.forward_while_running};
+            let system_items=vec![
+                entry(zsdesk_core::i18n::text("不接管系统资源管理器"),"integration-off",true,integration==zsdesk_windows::integration::Integration::Off),
+                entry(zsdesk_core::i18n::text("右键菜单“使用 ZSDesk 打开”"),"integration-context",true,integration==zsdesk_windows::integration::Integration::ContextMenu),
+                entry(zsdesk_core::i18n::text("默认用 ZSDesk 打开文件夹、磁盘、此电脑和 Win+E"),"integration-default",true,integration==zsdesk_windows::integration::Integration::Default),
+                MenuItemSpec::Separator,
+                entry(zsdesk_core::i18n::text("接管系统浏览窗口"),"integration-forward-unhandled",true,forward),
+                entry(zsdesk_core::i18n::text("接管文件选择窗口（多标签）"),"integration-file-dialog-takeover",true,session.ui.file_dialog_takeover),
+            ];
+            items.push(submenu(zsdesk_core::i18n::text("系统集成"),system_items));
+        }
+        items
     }
 
     pub fn tray_menu(&self) -> MenuSpec {
@@ -2579,7 +2596,16 @@ impl DesktopHost {
                 let current=match super::startup_enabled(&self.config_path){Ok(value)=>value,Err(error)=>{self.notify_error(&zsdesk_core::tr_format!("无法读取登录启动：{error:#}", error=error));return After::Nothing;}};
                 if let Err(error)=super::set_startup_enabled(&self.config_path,!current){self.notify_error(&zsdesk_core::tr_format!("登录启动未完成：{error:#}", error=error));}
             }
-            "open-zsdesk" => self.open_explorer_args(&[]),
+            "open-zsdesk" => {
+                if crate::edition::DESKTOP_ONLY {
+                    self.open_explorer_args(&["--win-e".into()]);
+                } else {
+                    self.open_explorer_args(&[]);
+                }
+            },
+            "integration-off"|"integration-context"|"integration-default"=>self.apply_system_integration(id),
+            "integration-forward-unhandled"=>self.toggle_system_window_forwarding(),
+            "integration-file-dialog-takeover"=>self.toggle_file_dialog_takeover(),
             "quit" => return After::Quit,
             id if id.starts_with("theme-") => {
                 self.config.settings.theme = match id { "theme-light" => FenceTheme::Light, "theme-system" => FenceTheme::System, _ => FenceTheme::Dark };
@@ -2651,7 +2677,7 @@ impl DesktopHost {
         }
         if focused.is_some_and(|e| e.is_container() && e.path.is_some()) {
             if !fence.is_desktop() { items.push(entry(zsdesk_core::i18n::text("在格子中打开"), "open-in-fence", true, false)); }
-            items.push(entry(if crate::edition::DESKTOP_ONLY{zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-in-zsdesk", true, false));
+            items.push(entry(zsdesk_core::i18n::text("在 ZSDesk 中打开"), "open-in-zsdesk", true, false));
         }
         if fence.is_desktop() {
             let mut targets: Vec<MenuItemSpec> = self.config.fences.iter().filter(|f| f.is_desktop() && f.id != id)
@@ -2799,11 +2825,6 @@ impl DesktopHost {
     }
 
     fn open_explorer_args(&self, args: &[std::ffi::OsString]) {
-        if crate::edition::DESKTOP_ONLY{
-            let target=args.first().cloned().unwrap_or_else(||"shell:MyComputerFolder".into());
-            if let Err(error)=crate::app::open_original_explorer(target){self.notify_error(&zsdesk_core::tr_format!("无法打开文件夹：{error:#}", error=error));}
-            return;
-        }
         match crate::runtime::enqueue_local(&self.explorer_config,args.to_vec()) {
             Ok(true)=>return,
             Ok(false)=>{},
@@ -2814,6 +2835,58 @@ impl DesktopHost {
         if let Some(dir) = self.explorer_config.parent() { command.arg("--profile-dir").arg(dir); }
         command.args(args);
         let _ = command.spawn();
+    }
+
+    fn apply_system_integration(&mut self, id: &str) {
+        use zsdesk_windows::integration::{self, Integration};
+        let level = match id {
+            "integration-default" => Integration::Default,
+            "integration-context" => Integration::ContextMenu,
+            _ => Integration::Off,
+        };
+        if level == Integration::Default {
+            let text = zsdesk_core::i18n::wide("Win+E、文件夹、磁盘和桌面“此电脑”将用 ZSDesk 打开（仅当前用户）。系统会保存原有设置以便恢复。\n\n继续？");
+            let title = zsdesk_core::i18n::wide("默认用 ZSDesk 打开");
+            if unsafe { MessageBoxW(Some(self.hwnd), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK { return; }
+        }
+        let Ok(executable) = std::env::current_exe() else { return; };
+        let backup = self.explorer_config.with_file_name("takeover-backup.json");
+        let result = if level == Integration::Default {
+            integration::apply_confirmed_default(&executable, &backup)
+        } else {
+            integration::apply(level, &executable, &backup)
+        };
+        match result {
+            Ok(()) => if let Err(error) = crate::quick_search::start_if_enabled(&self.explorer_config) {
+                self.notify_error(&format!("系统集成已保存，但后台接管未启动：{error:#}"));
+            },
+            Err(error) => self.notify_error(&format!("系统集成未完成：{error:#}")),
+        }
+    }
+
+    fn toggle_system_window_forwarding(&mut self) {
+        let integration = zsdesk_windows::integration::current();
+        let Ok(session) = crate::storage::load_or_default(&self.explorer_config) else { return; };
+        let registered = integration == zsdesk_windows::integration::Integration::Default;
+        let current = if registered { session.ui.forward_unhandled_windows } else { session.ui.forward_while_running };
+        if let Err(error) = crate::storage::save_forwarding(&self.explorer_config, registered, !current) {
+            self.notify_error(&format!("系统浏览窗口接管设置未保存：{error:#}"));
+            return;
+        }
+        if let Err(error) = crate::quick_search::start_if_enabled(&self.explorer_config) {
+            self.notify_error(&format!("后台系统窗口接管未启动：{error:#}"));
+        }
+    }
+
+    fn toggle_file_dialog_takeover(&mut self) {
+        let enabled = crate::storage::load_or_default(&self.explorer_config).is_ok_and(|session| session.ui.file_dialog_takeover);
+        if let Err(error) = crate::storage::save_file_dialog_takeover(&self.explorer_config, !enabled) {
+            self.notify_error(&format!("文件选择窗口接管设置未保存：{error:#}"));
+            return;
+        }
+        if let Err(error) = crate::quick_search::start_if_enabled(&self.explorer_config) {
+            self.notify_error(&format!("文件选择窗口接管未启动：{error:#}"));
+        }
     }
 
     // ---- drag and drop -------------------------------------------------------

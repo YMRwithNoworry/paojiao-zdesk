@@ -90,14 +90,14 @@ pub fn owns_integration(profile:&Path)->bool{
 /// A permanent folder registration and its separate forwarding switch own
 /// the resident listener even when the last file window closes.
 pub(crate) fn permanent_enabled(profile:&Path)->bool{
-    !crate::edition::DESKTOP_ONLY && owns_integration(profile)
-        && crate::storage::load(profile).is_ok_and(|session|session.ui.forward_unhandled_windows)
+    owns_integration(profile)
+        && crate::storage::load_or_default(profile).is_ok_and(|session|session.ui.forward_unhandled_windows)
 }
 fn forwarding_policy(registered:bool,window_open:bool,permanent:bool,temporary:bool)->bool{
     if registered{permanent}else{window_open&&temporary}
 }
 pub(crate) fn enabled(profile:&Path)->bool{
-    !crate::edition::DESKTOP_ONLY&&crate::storage::load(profile).is_ok_and(|session|
+    crate::storage::load_or_default(profile).is_ok_and(|session|
         forwarding_policy(owns_integration(profile),find_target(profile).is_some(),session.ui.forward_unhandled_windows,session.ui.forward_while_running))
 }
 struct Apartment;

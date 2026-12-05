@@ -85,12 +85,6 @@ fn main() {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
-        // Folders opened through system integration must never lose their opener.
-        if let Some(target)=app::shell_open_target() {
-            let _=app::open_original_explorer(target);
-            return;
-        }
-        if app::is_win_e() && app::open_original_explorer("shell:MyComputerFolder".into()).is_ok(){return;}
         let message:Vec<u16>=format!("{error:#}").encode_utf16().chain(Some(0)).collect();
         unsafe {windows::Win32::UI::WindowsAndMessaging::MessageBoxW(None,windows::core::PCWSTR(message.as_ptr()),
             windows::core::w!("ZSDesk"),windows::Win32::UI::WindowsAndMessaging::MB_OK|windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);}

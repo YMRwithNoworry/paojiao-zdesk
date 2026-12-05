@@ -8,11 +8,18 @@ const DISCOVERY_MS: u64 = 8000;
 const MASKED_PREPARE_MS: u64 = 2500;
 const HEARTBEAT_MS: u64 = 10000;
 const COMPLETE_MS:u64=2000;
+const CANDIDATE_SETTLE_MS:u64=250;
+const CANDIDATE_RETRY_MS:u64=50;
+const MAX_PENDING_CANDIDATES:usize=16;
 fn now()->u64{unsafe{GetTickCount64()}}
+fn candidate_settled(started:u64,current:u64)->bool{current.saturating_sub(started)>=CANDIDATE_SETTLE_MS}
+fn candidate_expired(started:u64,current:u64)->bool{current.saturating_sub(started)>DISCOVERY_MS}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 struct Lease{source:guard::Identity,token:u64,style:u32,started:u64}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+pub(super) struct Signature{pub pid:u32,pub class:String,pub title:String,pub accept:String,pub controls:Vec<String>}
 #[derive(serde::Serialize,serde::Deserialize)]
-enum Event{Ready,Prepared(Lease),Hidden(Lease),Released(u64)}
+enum Event{Ready,Observed(Signature),Prepared(Lease),Hidden(Lease),Released(u64)}
 #[derive(serde::Serialize,serde::Deserialize)]
 enum Control{Enable(bool),Heartbeat,Hide(u64),Bind(u64,isize),Complete(u64),Restore(u64),Shutdown}
 type Pipe=Arc<Mutex<Option<ChildStdin>>>;
@@ -20,6 +27,17 @@ fn command(pipe:&Pipe,value:&Control)->Result<()>{
     let mut locked=pipe.lock().map_err(|_|anyhow::anyhow!("dialog guard lock"))?;
     let stream=locked.as_mut().context("dialog guard stopped")?;
     serde_json::to_writer(&mut *stream,value)?;stream.write_all(b"\n")?;stream.flush()?;Ok(())
+}
+pub(super) fn signature(window:HWND,pid:u32)->Signature{
+    let mut controls=Vec::new();
+    unsafe extern "system" fn visit(child:HWND,data:LPARAM)->BOOL{
+        let values=unsafe{&mut*(data.0 as*mut Vec<String>)};
+        if values.len()<24{let name=class(child).chars().take(32).collect::<String>();values.push(format!("{name}#{}",unsafe{GetDlgCtrlID(child)}));}
+        true.into()
+    }
+    let _=unsafe{EnumChildWindows(Some(window),Some(visit),LPARAM(&mut controls as*mut _ as isize))};
+    Signature{pid,class:class(window),title:text(window).unwrap_or_default().chars().take(128).collect(),
+        accept:unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).unwrap_or_default().chars().take(128).collect(),controls}
 }
 fn marked(lease:&Lease)->bool{lease.source.matches()&&unsafe{GetPropW(lease.source.hwnd(),MARKER)}.0 as usize==lease.token as usize}
 fn frame(window:HWND){let _=unsafe{SetWindowPos(window,None,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS)};}
@@ -48,7 +66,7 @@ impl Claim{
     pub fn complete(mut self)->Result<()>{ensure!(self.active(),"原文件选择窗口已恢复");command(&self.pipe,&Control::Complete(self.token()))?;self.transferred=true;Ok(())}
 }
 impl Drop for Claim{fn drop(&mut self){if !self.transferred{let _=command(&self.pipe,&Control::Restore(self.token()));restore(&self.lease);}}}
-pub(super) struct Connection{pipe:Pipe,events:mpsc::Receiver<Lease>,child:Child,reader:Option<JoinHandle<()>>}
+pub(super) struct Connection{pipe:Pipe,events:mpsc::Receiver<Lease>,observation:Arc<Mutex<Option<Signature>>>,child:Child,reader:Option<JoinHandle<()>>}
 impl Connection{
     pub fn spawn()->Result<Self>{Self::spawn_using(&std::env::current_exe()?)}
     pub(super) fn spawn_using(executable:&Path)->Result<Self>{Self::spawn_for(executable,None)}
@@ -64,6 +82,7 @@ impl Connection{
         let mut child=process.spawn()?;
         let pipe=Arc::new(Mutex::new(child.stdin.take()));let input=pipe.clone();let stdout=child.stdout.take().context("dialog watcher output")?;
         let(tx,events)=mpsc::channel();let(ready_tx,ready_rx)=mpsc::sync_channel(1);
+        let observation=Arc::new(Mutex::new(None));let latest=observation.clone();
         let reader=thread::spawn(move||{
             let mut known=HashMap::<u64,Lease>::new();
             for line in BufReader::new(stdout).lines(){
@@ -71,6 +90,7 @@ impl Connection{
                 if line.len()>8192{break;}let Ok(event)=serde_json::from_str::<Event>(&line)else{break;};
                 match event{
                     Event::Ready=>{let _=ready_tx.try_send(true);},
+                    Event::Observed(signature)=>{if let Ok(mut value)=latest.lock(){*value=Some(signature);}},
                     Event::Prepared(lease)=>{let token=lease.token;known.insert(token,lease);let _=command(&input,&Control::Hide(token));},
                     Event::Hidden(lease)=>{if tx.send(lease).is_err(){break;}},
                     Event::Released(token)=>{known.remove(&token);},
@@ -78,11 +98,12 @@ impl Connection{
             }
             for lease in known.values(){restore(lease);}
         });
-        let result=Self{pipe,events,child,reader:Some(reader)};
+        let result=Self{pipe,events,observation,child,reader:Some(reader)};
         ensure!(ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false),"文件选择接管监听未就绪");Ok(result)
     }
     pub fn enable(&self,value:bool)->Result<()>{command(&self.pipe,&Control::Enable(value))}
     pub fn heartbeat(&self)->Result<()>{command(&self.pipe,&Control::Heartbeat)}
+    pub fn latest_observation(&self)->Option<Signature>{self.observation.lock().ok()?.clone()}
     pub fn exited(&mut self)->bool{self.child.try_wait().ok().flatten().is_some()}
     pub fn claims(&self)->Vec<Claim>{self.events.try_iter().map(|lease|Claim{lease,pipe:self.pipe.clone(),transferred:false}).collect()}
 }
@@ -93,7 +114,9 @@ impl Drop for Connection{fn drop(&mut self){
     if let Some(reader)=self.reader.take(){let _=reader.join();}
 }}
 struct Entry{lease:Lease,hidden:bool,picker:Option<isize>,finishing:Option<u64>}
-struct Watcher{parent:u32,target:Option<u32>,enabled:bool,heartbeat:u64,serial:u64,known:HashSet<isize>,pending:HashMap<isize,u64>,entries:HashMap<u64,Entry>,output:mpsc::SyncSender<Event>}
+#[derive(Clone,Copy)]
+struct Candidate{started:u64,next_check:u64}
+struct Watcher{parent:u32,target:Option<u32>,enabled:bool,heartbeat:u64,serial:u64,known:HashSet<isize>,diagnosed:HashSet<isize>,pending:HashMap<isize,Candidate>,entries:HashMap<u64,Entry>,output:mpsc::SyncSender<Event>}
 thread_local!{
     static WATCHER:RefCell<Option<Watcher>>=const{RefCell::new(None)};
     static COMMANDS:RefCell<Option<mpsc::Receiver<Control>>>=const{RefCell::new(None)};
@@ -110,8 +133,8 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
         if let Some(watcher)=slot.as_mut(){
             watcher.observe(source);
             let key = source.0 as isize;
-            if let Some(stamp) = watcher.pending.get(&key).copied() {
-                watcher.prepare(key, stamp);
+            if let Some(candidate) = watcher.pending.get(&key).copied() {
+                watcher.prepare(key, &candidate);
             }
             true
         }else{false}});
@@ -137,22 +160,38 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
 }
 impl Watcher{
     fn release(&mut self,token:u64){if let Some(entry)=self.entries.remove(&token){restore(&entry.lease);let _=self.output.try_send(Event::Released(token));}}
-    fn clear(&mut self){let tokens:Vec<_>=self.entries.keys().copied().collect();for token in tokens{self.release(token);}self.pending.clear();}
+    fn clear(&mut self){let tokens:Vec<_>=self.entries.keys().copied().collect();for token in tokens{self.release(token);}self.pending.clear();self.diagnosed.clear();}
     fn observe(&mut self,window:HWND){
         if !self.enabled{return;}let root=unsafe{GetAncestor(window,GA_ROOT)};
-        if root.0.is_null()||class(root)!="#32770"{return;}let key=root.0 as isize;
+        if root.0.is_null(){return;}let key=root.0 as isize;
         if self.known.contains(&key)||self.entries.len()>=4{return;}
         let mut pid=0;unsafe{GetWindowThreadProcessId(root,Some(&mut pid));}
         if pid==0||pid==self.parent||pid==std::process::id()||self.target.is_some_and(|target|target!=pid){return;}
-        self.pending.entry(key).or_insert_with(now);
+        if class(root)!="#32770"{
+            let owned=unsafe{GetWindow(root,GW_OWNER)}.is_ok_and(|owner|!owner.0.is_null());
+            let modal=unsafe{GetWindowLongPtrW(root,GWL_EXSTYLE)}as u32&WS_EX_DLGMODALFRAME.0!=0;
+            if !owned&&!modal{return;}
+        }
+        if self.pending.len()>=MAX_PENDING_CANDIDATES&&!self.pending.contains_key(&key){return;}
+        self.pending.entry(key).or_insert_with(||{let started=now();Candidate{started,next_check:started}});
     }
-    fn prepare(&mut self, key: isize, stamp: u64) {
+    fn prepare(&mut self, key: isize, candidate: &Candidate) {
         let window = HWND(key as *mut _);
-        if !unsafe { IsWindow(Some(window)) }.as_bool() || now().saturating_sub(stamp) > DISCOVERY_MS {
+        let current=now();
+        if !unsafe { IsWindow(Some(window)) }.as_bool() || candidate_expired(candidate.started,current) {
             self.pending.remove(&key);
+            self.diagnosed.remove(&key);
             return;
         }
         if self.entries.len() >= 4 { return; }
+        if class(window)!="#32770"{
+            if !candidate_settled(candidate.started,current){return;}
+            if self.diagnosed.insert(key){
+                let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
+                let _=self.output.try_send(Event::Observed(signature(window,pid)));
+            }
+            return;
+        }
 
         let part = parts(window);
         // The filename and acceptance controls exist before the Shell view loads.
@@ -161,10 +200,15 @@ impl Watcher{
         let provisional = part.native && (open_label(&accept) || matches!(accept.as_str(), "上传" | "upload")
             || qq_upload_signature(part.native,text(window).as_deref(),&accept)
             || accept.starts_with("选择文件夹") || accept.starts_with("select folder"));
-        if !provisional && (part.name.0.is_null() || dialog_kind(window, &part, None).is_none()) { return; }
+        if !provisional && (part.name.0.is_null() || dialog_kind(window, &part, None).is_none()) {
+            if !candidate_settled(candidate.started,current){return;}
+            if self.diagnosed.insert(key){
+                let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
+                let _=self.output.try_send(Event::Observed(signature(window,pid)));
+            }
+            return;
+        }
 
-        self.pending.remove(&key);
-        self.known.insert(key);
         let Some(source) = guard::Identity::capture(window) else { return; };
         let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
         if style & WS_EX_LAYERED.0 != 0 || !unsafe { IsWindowEnabled(window) }.as_bool() { return; }
@@ -172,6 +216,9 @@ impl Watcher{
         let token = self.serial;
         let lease = Lease { source, token, style, started: now() };
         if self.output.try_send(Event::Prepared(lease.clone())).is_ok() {
+            self.pending.remove(&key);
+            self.diagnosed.remove(&key);
+            self.known.insert(key);
             self.entries.insert(token, Entry { lease, hidden: false, picker: None, finishing: None });
         }
     }
@@ -191,8 +238,15 @@ impl Watcher{
         }
         for token in expired{self.release(token);}
         self.known.retain(|key|unsafe{IsWindow(Some(HWND(*key as*mut _)))}.as_bool());
-        let pending: Vec<_> = self.pending.iter().map(|(key, stamp)| (*key, *stamp)).collect();
-        for (key, stamp) in pending { self.prepare(key, stamp); }
+        let current=now();
+        let pending: Vec<_> = self.pending.iter_mut()
+            .filter_map(|(key,candidate)|{
+                if current>=candidate.next_check {
+                    candidate.next_check=current.saturating_add(CANDIDATE_RETRY_MS);
+                    Some((*key,candidate.started))
+                }else{None}
+            }).collect();
+        for (key,started) in pending { self.prepare(key,&Candidate{started,next_check:current}); }
     }
     fn control(&mut self,value:Control)->bool{match value{
         Control::Enable(enabled)=>{self.heartbeat=now();if self.enabled!=enabled{self.clear();self.enabled=enabled;self.known.clear();
@@ -212,7 +266,7 @@ impl Watcher{
 unsafe extern "system" fn event(_:HWINEVENTHOOK,kind:u32,window:HWND,object:i32,child:i32,_:u32,_:u32){
     if object!=OBJID_WINDOW.0||child!=0{return;}
     WATCHER.with(|slot|{if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(watcher)=slot.as_mut(){
-        if kind==EVENT_OBJECT_DESTROY{watcher.known.remove(&(window.0 as isize));watcher.pending.remove(&(window.0 as isize));}else{watcher.observe(window);}
+        if kind==EVENT_OBJECT_DESTROY{watcher.known.remove(&(window.0 as isize));watcher.diagnosed.remove(&(window.0 as isize));watcher.pending.remove(&(window.0 as isize));}else{watcher.observe(window);}
     }}});
 }
 pub(super) fn run_if_requested()->Option<Result<()>>{
@@ -229,7 +283,7 @@ fn run()->Result<()>{
     thread::spawn(move||{let mut stream=std::io::stdout().lock();
         for event in events{if serde_json::to_writer(&mut stream,&event).is_err()||stream.write_all(b"\n").is_err()||stream.flush().is_err(){break;}}signal.store(true,Ordering::Release);});
     let target=std::env::args().nth(4).map(|value|value.parse()).transpose()?;
-    WATCHER.with(|slot|*slot.borrow_mut()=Some(Watcher{parent:parent_pid,target,enabled:false,heartbeat:now(),serial:now().saturating_mul(65536),known:HashSet::new(),pending:HashMap::new(),entries:HashMap::new(),output}));
+    WATCHER.with(|slot|*slot.borrow_mut()=Some(Watcher{parent:parent_pid,target,enabled:false,heartbeat:now(),serial:now().saturating_mul(65536),known:HashSet::new(),diagnosed:HashSet::new(),pending:HashMap::new(),entries:HashMap::new(),output}));
     COMMANDS.with(|slot|*slot.borrow_mut()=Some(commands));
     struct Recovery;impl Drop for Recovery{fn drop(&mut self){WATCHER.with(|slot|{if let Some(mut watcher)=slot.borrow_mut().take(){watcher.clear();}});}}let _recovery=Recovery;
     let _early=crate::early_window_hook::Hook::install(w!("ZSDesk.EarlyDialog.Guard"),Some(early_message),false)?;
@@ -246,6 +300,16 @@ fn run()->Result<()>{
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn unsupported_windows_settle_before_diagnostics(){
+        assert!(!candidate_settled(100,349));
+        assert!(candidate_settled(100,350));
+        assert!(!candidate_settled(100,99));
+    }
+    #[test]fn unrecognized_windows_remain_candidates_until_discovery_expires(){
+        assert!(!candidate_expired(100,DISCOVERY_MS+100));
+        assert!(candidate_expired(100,DISCOVERY_MS+101));
+        assert!(!candidate_expired(100,99));
+    }
     use std::{fs,os::windows::process::CommandExt};
     #[test]
     #[ignore="Owned source process for native early-dialog tests"]
