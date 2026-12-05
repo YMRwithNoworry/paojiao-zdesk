@@ -2,7 +2,7 @@
 //! Wire definitions: https://www.voidtools.com/support/everything/sdk/ipc/
 use super::*;
 use anyhow::ensure;
-use windows::{core::PCWSTR,Win32::{Foundation::{HINSTANCE,LRESULT},System::{DataExchange::COPYDATASTRUCT,LibraryLoader::GetModuleHandleW},UI::{WindowsAndMessaging::*,Shell::{FileOpenDialog,IFileOpenDialog,Common::COMDLG_FILTERSPEC,FOS_FILEMUSTEXIST,FOS_FORCEFILESYSTEM,FOS_PATHMUSTEXIST,SIGDN_FILESYSPATH}}}};
+use windows::{core::PCWSTR,Win32::{Foundation::{HINSTANCE,LRESULT},System::{DataExchange::COPYDATASTRUCT,LibraryLoader::GetModuleHandleW},UI::WindowsAndMessaging::*}};
 #[path="everything_runtime.rs"]
 mod runtime;
 
@@ -39,15 +39,10 @@ pub fn available(configured:Option<&Path>)->bool{runtime::available(configured)}
 pub fn status_report(profile:&Path)->String{runtime::status_report(profile)}
 pub fn open_settings(profile:&Path)->Result<()>{super::require_everything(profile)?;runtime::open_settings(profile)}
 
-pub fn choose_executable(owner:HWND)->Result<Option<PathBuf>>{
-    use windows::Win32::System::Com::{CoCreateInstance,CLSCTX_INPROC_SERVER,CoTaskMemFree};
-    let dialog:IFileOpenDialog=unsafe{CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER)}?;
-    unsafe{dialog.SetTitle(windows::core::w!("选择已安装的 Everything"))?;
-        dialog.SetOptions(FOS_FILEMUSTEXIST|FOS_PATHMUSTEXIST|FOS_FORCEFILESYSTEM)?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC{pszName:windows::core::w!("Everything 程序"),pszSpec:windows::core::w!("Everything*.exe")}])?;}
-    if let Err(error)=unsafe{dialog.Show(Some(owner))}{if error.code().0 as u32==0x800704c7{return Ok(None);}return Err(error.into());}
-    let item=unsafe{dialog.GetResult()?};let text=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)?};
-    let path=unsafe{text.to_string()}.map(PathBuf::from);unsafe{CoTaskMemFree(Some(text.0.cast()))};let path=path?;
+pub fn choose_executable(owner:HWND,profile:&Path,initial:Option<zsdesk_core::model::explorer::ShellLocation>)->Result<Option<PathBuf>>{
+    let types=vec![crate::window::picker::FileType{label:"Everything 程序 (*.exe)".into(),pattern:"Everything*.exe".into()}];
+    let Some(path)=crate::window::picker::choose_one(owner,profile,"选择已安装的 Everything",initial,
+        crate::window::picker::SelectionKind::Files,types)? else{return Ok(None);};
     runtime::ensure_executable(&path)?;Ok(Some(path))
 }
 

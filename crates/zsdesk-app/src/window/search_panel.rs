@@ -1,11 +1,7 @@
 //! Search controls embedded above the native Shell results view.
 use super::*;
 use crate::fast_search::everything::SearchSort;
-use windows::Win32::{
-    System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
-    UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-        FOS_PICKFOLDERS, SIGDN_FILESYSPATH},
-};
+use std::path::Path;
 use zsdesk_ui::{chrome::SearchPanelHit, menus, theme::{glyph, FencePalette}};
 use zsdesk_windows::gfx::{Align, Canvas, Color, RectF, TextStyle};
 
@@ -313,7 +309,7 @@ impl WindowState {
         let scope = match choice.as_deref() {
             Some("all") => None,
             Some("current") => { let Some(path) = current else { return }; Some(path) },
-            Some("choose") => match choose_scope(self.hwnd) {
+            Some("choose") => match choose_scope(self.hwnd,&self.config_path,self.current_location().clone()) {
                 Ok(Some(path)) => Some(path), Ok(None) => return,
                 Err(error) => { self.show_message(zsdesk_core::tr_format!("无法选择搜索文件夹：{error:#}", error=error)); return; }
             },
@@ -337,19 +333,6 @@ impl WindowState {
     }
 }
 
-fn choose_scope(owner: HWND) -> Result<Option<PathBuf>> {
-    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }?;
-    unsafe {
-        dialog.SetTitle(windows::core::w!("选择搜索范围"))?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-    }
-    if let Err(error) = unsafe { dialog.Show(Some(owner)) } {
-        if error.code().0 as u32 == 0x800704c7 { return Ok(None); }
-        return Err(error.into());
-    }
-    let item = unsafe { dialog.GetResult()? };
-    let value = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
-    let path = unsafe { value.to_string() }.map(PathBuf::from);
-    unsafe { CoTaskMemFree(Some(value.0.cast())); }
-    Ok(Some(path?))
+fn choose_scope(owner:HWND,profile:&Path,initial:zsdesk_core::model::explorer::ShellLocation)->Result<Option<PathBuf>>{
+    super::picker::choose_one(owner,profile,"选择搜索范围",Some(initial),super::picker::SelectionKind::Folders,Vec::new())
 }

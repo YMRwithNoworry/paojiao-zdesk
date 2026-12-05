@@ -2,6 +2,7 @@
 //! worker; selecting applications does not inject or enable anything by itself.
 use super::*;
 use crate::routing_control;
+use std::path::Path;
 use zsdesk_ui::menus::{entry, menu, submenu, MenuItemSpec};
 
 impl WindowState {
@@ -110,7 +111,7 @@ impl WindowState {
         let choice = super::input::popup(self.hwnd, &menu(items), Some(self.layout.app_menu));
         let result = match choice.as_deref() {
             Some("discover") => routing_control::request_discovery(&self.config_path, self.hwnd),
-            Some("add") => match pick_executable(self.hwnd) {
+            Some("add") => match pick_executable(self.hwnd,&self.config_path,self.current_location().clone()) {
                 Some(path) => routing_control::request_add(&self.config_path, path, self.hwnd),
                 None => Ok(()),
             },
@@ -141,7 +142,7 @@ impl WindowState {
             }
             Some(value) if value.starts_with("caller-") => {
                 match value[7..].parse::<u32>().ok().and_then(|id| settings.applications.iter().find(|app| app.id == id)) {
-                    Some(app) => match pick_module(self.hwnd) {
+                    Some(app) => match pick_module(self.hwnd,&self.config_path,self.current_location().clone()) {
                         Some(module) => routing_control::request_add_with_caller(&self.config_path, app.executable.clone(), module, self.hwnd),
                         None => Ok(()),
                     },
@@ -156,47 +157,18 @@ impl WindowState {
     }
 }
 
-fn pick_executable(owner: HWND) -> Option<PathBuf> {
-    pick_component(owner, false)
+fn pick_executable(owner:HWND,profile:&Path,initial:zsdesk_core::model::explorer::ShellLocation)->Option<PathBuf>{
+    pick_component(owner,profile,initial,false)
 }
 
-fn pick_module(owner: HWND) -> Option<PathBuf> {
-    pick_component(owner, true)
+fn pick_module(owner:HWND,profile:&Path,initial:zsdesk_core::model::explorer::ShellLocation)->Option<PathBuf>{
+    pick_component(owner,profile,initial,true)
 }
 
-fn pick_component(owner: HWND, module: bool) -> Option<PathBuf> {
-    use windows::{
-        core::w,
-        Win32::{
-            System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
-            UI::Shell::{
-                FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-                SIGDN_FILESYSPATH,
-            },
-        },
-    };
-    let dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
-    unsafe {
-        let flags = dialog.GetOptions().ok()?;
-        dialog
-            .SetOptions(flags | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)
-            .ok()?;
-        let _ = dialog.SetTitle(if module { w!("选择该程序目录内负责打开文件夹的组件（.dll）") }
-            else { w!("选择需要转发文件定位的程序（.exe）") });
-        dialog.Show(Some(owner)).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let text = path.to_string();
-        CoTaskMemFree(Some(path.0.cast()));
-        let path = PathBuf::from(text.ok()?);
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(if module { "dll" } else { "exe" }))
-        {
-            Some(path)
-        } else {
-            None
-        }
-    }
+fn pick_component(owner:HWND,profile:&Path,initial:zsdesk_core::model::explorer::ShellLocation,module:bool)->Option<PathBuf>{
+    let extension=if module{"dll"}else{"exe"};
+    let title=if module{"选择该程序目录内负责打开文件夹的组件（.dll）"}else{"选择需要转发文件定位的程序（.exe）"};
+    let types=vec![super::picker::FileType{label:format!("{} 文件 (*.{extension})",if module{"组件"}else{"程序"}),pattern:format!("*.{extension}")}];
+    super::picker::choose_one(owner,profile,title,Some(initial),super::picker::SelectionKind::Files,types).ok().flatten()
+        .filter(|path|path.extension().is_some_and(|value|value.eq_ignore_ascii_case(extension)))
 }

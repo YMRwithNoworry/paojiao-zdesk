@@ -279,6 +279,18 @@ fn with_host<R>(f: impl FnOnce(&mut DesktopHost) -> R) -> Option<R> {
     HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut h| h.as_mut().map(f)))
 }
 
+fn pick_zsdesk_folder(title:&str)->Option<PathBuf>{
+    let (owner,profile)=with_host(|host|(host.hwnd,host.explorer_config.clone()))?;
+    match crate::window::picker::choose_one(owner,&profile,title,None,crate::window::picker::SelectionKind::Folders,Vec::new()){
+        Ok(path)=>path,
+        Err(error)=>{
+            let message=wide(&format!("无法打开 ZDesk 文件选择窗口：{error:#}"));
+            unsafe{MessageBoxW(Some(owner),PCWSTR(message.as_ptr()),PCWSTR(zsdesk_core::i18n::wide("文件选择").as_ptr()),MB_OK|MB_ICONERROR);}
+            None
+        }
+    }
+}
+
 fn instance_key(config: &std::path::Path) -> Vec<u16> {
     let mut h = DefaultHasher::new();
     config.to_string_lossy().to_lowercase().hash(&mut h);
@@ -846,7 +858,7 @@ fn run_after(after: After) {
         After::ProfileDirectory{reset}=>{
             let owner=with_host(|h|h.hwnd).unwrap_or_default();
             let dir=if reset{None}else{
-                let Some(path)=desktop::pick_folder(owner,zsdesk_core::i18n::text("选择默认配置目录"))else{return;};Some(path)
+                let Some(path)=pick_zsdesk_folder(zsdesk_core::i18n::text("选择默认配置目录"))else{return;};Some(path)
             };
             let message=match crate::storage::choose_profile_directory(dir.as_deref()){
                 Ok(())=>zsdesk_core::i18n::text(if reset{"下次普通启动使用默认配置目录"}else{"已保存默认配置目录。下次普通启动使用所选目录；空目录使用初始设置。"}).to_string(),
@@ -855,12 +867,10 @@ fn run_after(after: After) {
             unsafe{MessageBoxW(Some(owner),PCWSTR(wide(&message).as_ptr()),PCWSTR(zsdesk_core::i18n::wide("配置目录").as_ptr()),MB_OK);}
         }
         After::PickFolder { replace } => {
-            let owner = with_host(|h| h.hwnd).unwrap_or_default();
-            if let Some(path) = desktop::pick_folder(owner, zsdesk_core::i18n::text("选择要映射到桌面格子的文件夹")) { with_host(|h| h.add_folder_fence(path, replace)); }
+            if let Some(path) = pick_zsdesk_folder(zsdesk_core::i18n::text("选择要映射到桌面格子的文件夹")) { with_host(|h| h.add_folder_fence(path, replace)); }
         }
         After::PickFolderTab { to } => {
-            let owner = with_host(|h| h.hwnd).unwrap_or_default();
-            if let Some(path) = desktop::pick_folder(owner, zsdesk_core::i18n::text("选择要映射为标签的文件夹")) { with_host(|h| h.add_folder_tab(to, path)); }
+            if let Some(path) = pick_zsdesk_folder(zsdesk_core::i18n::text("选择要映射为标签的文件夹")) { with_host(|h| h.add_folder_tab(to, path)); }
         }
         After::AddTab { fence, point } => tab_popup(fence, point, |h| h.add_tab_menu()),
         After::TabList { fence, point } => tab_popup(fence, point, |h| h.tab_list_menu(fence)),

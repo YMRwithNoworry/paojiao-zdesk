@@ -26,6 +26,13 @@ mod right_click_tests {
 }
 
 impl WindowState {
+    fn choose_folder(&mut self,title:&str)->Option<std::path::PathBuf>{
+        let initial=self.current_location().clone();
+        match super::picker::choose_one(self.hwnd,&self.config_path,title,Some(initial),super::picker::SelectionKind::Folders,Vec::new()){
+            Ok(path)=>path,
+            Err(error)=>{self.show_message(format!("无法打开 ZDesk 文件选择窗口：{error:#}"));None}
+        }
+    }
     unsafe fn new_default_tab(&mut self){
         if let Ok(saved)=storage::load(&self.config_path){self.session.ui.new_tab_location=saved.ui.new_tab_location;}
         let current=self.search_controls().origin.unwrap_or_else(||self.current_location().clone());
@@ -869,7 +876,7 @@ impl WindowState {
                 if let Some(directory)=self.config_path.parent(){unsafe{self.new_tab(ShellLocation::Path(directory.to_path_buf()));}}
             },
             Some("profile-folder")=>{
-                if let Some(directory)=zsdesk_windows::desktop::pick_folder(self.hwnd,zsdesk_core::i18n::text("选择默认配置目录")){
+                if let Some(directory)=self.choose_folder(zsdesk_core::i18n::text("选择默认配置目录")){
                     match storage::choose_profile_directory(Some(&directory)){
                         Ok(())=>self.show_message(zsdesk_core::i18n::text("已保存默认配置目录。下次普通启动使用所选目录；空目录使用初始设置。").into()),
                         Err(error)=>self.show_message(error.to_string()),
@@ -897,7 +904,7 @@ impl WindowState {
                 let location=match id {
                     "startup-restore"=>StartupLocation::RestoreSession,
                     "startup-this-pc"=>StartupLocation::ThisPc,
-                    _=>{let Some(path)=zsdesk_windows::desktop::pick_folder(self.hwnd,zsdesk_core::i18n::text("选择默认打开的文件夹"))else{return;};StartupLocation::Folder(path)},
+                    _=>{let Some(path)=self.choose_folder(zsdesk_core::i18n::text("选择默认打开的文件夹"))else{return;};StartupLocation::Folder(path)},
                 };
                 match storage::save_startup_location(&self.config_path,&location){
                     Ok(())=>{self.session.ui.startup_location=location;self.show_message(zsdesk_core::i18n::text("默认位置已保存，下次重新打开窗口时生效").into());},
@@ -907,7 +914,7 @@ impl WindowState {
             Some(id @ ("new-tab-this-pc"|"new-tab-current"|"new-tab-folder"))=>{
                 use zsdesk_core::model::explorer::NewTabLocation;
                 let location=match id{"new-tab-this-pc"=>NewTabLocation::ThisPc,"new-tab-current"=>NewTabLocation::CurrentFolder,
-                    _=>{let Some(path)=zsdesk_windows::desktop::pick_folder(self.hwnd,zsdesk_core::i18n::text("选择新标签页打开的文件夹"))else{return;};NewTabLocation::Folder(path)}};
+                    _=>{let Some(path)=self.choose_folder(zsdesk_core::i18n::text("选择新标签页打开的文件夹"))else{return;};NewTabLocation::Folder(path)}};
                 match storage::save_new_tab_location(&self.config_path,&location){Ok(())=>{self.session.ui.new_tab_location=location;self.show_message(zsdesk_core::i18n::text("新标签页位置已保存").into());},Err(error)=>self.show_message(zsdesk_core::tr_format!("新标签页位置未保存：{error}", error=error))}
             },
             Some(id @ ("tab-color-selected" | "tab-color-inactive")) => self.apply_interface_choice(id),
@@ -918,7 +925,7 @@ impl WindowState {
                 let saved=self.session.ui.everything_executable.as_deref();
                 let choice=if id=="search-backend-everything" && crate::fast_search::everything::available(saved){
                     Ok(self.session.ui.everything_executable.clone())
-                }else{crate::fast_search::everything::choose_executable(self.hwnd)};
+                }else{crate::fast_search::everything::choose_executable(self.hwnd,&self.config_path,Some(self.current_location().clone()))};
                 match choice{
                     Ok(Some(path))=>{
                         self.session.ui.everything_executable=Some(path);

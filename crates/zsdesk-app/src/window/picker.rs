@@ -1,8 +1,8 @@
 //! File selection uses the ordinary explorer window and its existing tabs.
 use super::*;
-use std::{path::{Path,PathBuf},sync::mpsc::Sender};
+use std::{path::{Path,PathBuf},sync::{atomic::{AtomicU64,Ordering},mpsc::{self,Sender}},thread,time::Duration};
 use zsdesk_windows::gfx::{Canvas,RectF};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow,IsWindowEnabled};
 #[cfg(test)]#[path="picker_regression.rs"]mod native_tests;
 
 pub(crate) const MARKER:PCWSTR=windows::core::w!("ZSDesk.FilePicker.v1");
@@ -30,6 +30,21 @@ impl SelectionKind{
 #[derive(Clone)]pub(crate) struct Options{
     pub owner:Option<(isize,u32)>,pub token:u64,pub title:String,pub initial:ShellLocation,pub multiple:bool,pub kind:SelectionKind,
     pub initial_name:String,pub types:Vec<FileType>,pub filter:usize,pub events:Sender<Event>,
+}
+static NEXT_STANDALONE_TOKEN:AtomicU64=AtomicU64::new(1);
+struct ModalOwner{window:HWND,was_enabled:bool}
+impl ModalOwner{
+    fn disable(window:HWND)->Option<Self>{
+        if window.0.is_null()||!unsafe{IsWindow(Some(window))}.as_bool(){return None;}
+        let was_enabled=unsafe{IsWindowEnabled(window)}.as_bool();
+        if was_enabled{unsafe{let _=EnableWindow(window,false);}}
+        Some(Self{window,was_enabled})
+    }
+}
+impl Drop for ModalOwner{
+    fn drop(&mut self){
+        if self.was_enabled&&unsafe{IsWindow(Some(self.window))}.as_bool(){unsafe{let _=EnableWindow(self.window,true);}}
+    }
 }
 #[derive(Clone,Debug,Default)]pub(crate) enum Outcome{
     Selected{paths:Vec<PathBuf>,filter:usize},
@@ -75,6 +90,39 @@ pub(crate) fn run(session:ExplorerSession,profile:PathBuf,options:Options)->Resu
     struct Apartment;impl Drop for Apartment{fn drop(&mut self){zsdesk_windows::flyout::release_thread_resources();unsafe{OleUninitialize();}}}let _apartment=Apartment;
     unsafe{run_window(session,profile,None,true,true,None,Some(State::new(options,result.clone())))}?;
     let outcome=result.borrow().clone();Ok(outcome)
+}
+pub(crate) fn choose_one(owner:HWND,profile:&Path,title:&str,initial:Option<ShellLocation>,kind:SelectionKind,types:Vec<FileType>)->Result<Option<PathBuf>>{
+    let session=crate::storage::load(profile)?;
+    let initial=initial.or_else(||session.tabs.get(session.active_tab).map(|tab|tab.current().clone())).unwrap_or(ShellLocation::ThisPc);
+    let mut owner_pid=0;
+    let owner=(!owner.0.is_null()&&unsafe{GetWindowThreadProcessId(owner,Some(&mut owner_pid))}!=0&&owner_pid!=0)
+        .then_some((owner.0 as isize,owner_pid));
+    let token=NEXT_STANDALONE_TOKEN.fetch_add(1,Ordering::Relaxed).max(1);
+    let (events,receive)=mpsc::channel();
+    let options=Options{owner,token,title:title.into(),initial,multiple:false,kind,initial_name:String::new(),types,filter:0,events};
+    let profile=profile.to_path_buf();
+    let _modal_owner=owner.and_then(|(window,_)|ModalOwner::disable(HWND(window as*mut _)));
+    let worker=thread::Builder::new().name("zsdesk-standalone-picker".into()).spawn(move||run(session,profile,options))?;
+    let mut picker_window=None;
+    loop{
+        match receive.recv_timeout(Duration::from_millis(100)){
+            Ok(Event::Ready{token:ready,window}) if ready==token=>picker_window=Some(window),
+            Ok(Event::Submit{token:submitted,outcome}) if submitted==token=>{
+                let Some(window)=picker_window else{continue;};
+                let reply=match outcome{Outcome::Cancelled=>NativeReply::Cancelled,Outcome::Selected{..}=>NativeReply::Accepted};
+                let _=native_reply(window,token,reply);
+            },
+            Ok(Event::UseOriginal{token:submitted}) if submitted==token=>{
+                if let Some(window)=picker_window{let _=native_reply(window,token,NativeReply::Fallback);}
+            },
+            Ok(Event::Finished{token:finished,..}) if finished==token=>break,
+            Ok(_)=>{},
+            Err(mpsc::RecvTimeoutError::Timeout)=>{},
+            Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+        }
+    }
+    let outcome=worker.join().map_err(|_|anyhow::anyhow!("ZDesk 文件选择窗口异常退出"))??;
+    match outcome{Outcome::Selected{mut paths,..}=>Ok(paths.pop()),Outcome::Cancelled=>Ok(None)}
 }
 impl WindowState{
     pub(super) fn picker_close_pending(&mut self)->bool{
