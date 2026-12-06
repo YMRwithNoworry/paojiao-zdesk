@@ -881,6 +881,11 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
             match capture(HWND(self.hwnd as *mut _),self.source,window){Some(callback)=>Some(callback),None=>return Ok(())}
         }else{None};
         let Ok(item)=(unsafe {selected_shell_item(view)}) else{return Err(Error::from_hresult(S_FALSE));};
+        if self.picker.borrow().is_none()&&super::shell_item::is_power_options_item(&item){
+            return match unsafe{super::shell_item::open_power_options(HWND(self.hwnd as*mut _))}{
+                Ok(())=>Ok(()),Err(error)=>{super::menu::report_failure(HWND(self.hwnd as*mut _),error.code());Err(error)}
+            };
+        }
         if !unsafe {is_folder(&item)} {return Err(Error::from_hresult(S_FALSE));}
         let Some(location)=(unsafe {location_from_shell_item(&item)}) else{return Err(Error::from_hresult(S_FALSE));};
         if let Some(callback)=callback{callback(location);}else{post_location(self.hwnd,self.source,WM_SHELL_FOLDER_INVOKED,location);}

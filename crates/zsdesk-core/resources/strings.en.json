@@ -445,6 +445,7 @@
   "运行中": "Running",
   "已暂停": "Paused",
   "无法打开快速搜索：{error:#}": "Unable to open quick search: {error:#}",
+  "无法打开电源选项：{error}": "Could not open Power Options: {error}",
   "“{name}”已在收藏栏中": "“{name}” is already bookmarked",
   "“{}”中没有可打开的文件夹": "“{}” contains no folders to open",
   "标签页 {}": "Tab {}",

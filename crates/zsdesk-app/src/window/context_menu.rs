@@ -238,6 +238,10 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
 fn open_folder(owner:HWND,identity:super::pane_input::Identity,pidls:&[Vec<u8>])->bool{
     if pidls.len()!=1{return false;}
     let Ok(item)=zsdesk_windows::shell::pidl::item_from_pidl(&pidls[0])else{return false;};
+    if zsdesk_windows::shell::is_power_options_item(&item){
+        if let Err(error)=unsafe{zsdesk_windows::shell::open_power_options(owner)}{menu::report_failure(owner,error.code());}
+        return true;
+    }
     if !unsafe{item.GetAttributes(SFGAO_FOLDER)}.is_ok_and(|attributes|attributes.0&SFGAO_FOLDER.0!=0){return false;}
     let Some(location)=(unsafe{zsdesk_windows::shell::location_from_shell_item(&item)})else{return false;};
     if !super::pane_input::post(owner,identity,super::pane_input::Intent::NavigateFolder(location)){

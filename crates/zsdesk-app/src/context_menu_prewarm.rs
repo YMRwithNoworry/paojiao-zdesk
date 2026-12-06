@@ -2,7 +2,7 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-pub(crate) const SETTLE_MS:u32=220;
+pub(crate) const SETTLE_MS:u32=80;
 static BUSY:AtomicBool=AtomicBool::new(false);
 static EPOCH:AtomicU64=AtomicU64::new(0);
 static LAST_START:Mutex<Option<Instant>>=Mutex::new(None);

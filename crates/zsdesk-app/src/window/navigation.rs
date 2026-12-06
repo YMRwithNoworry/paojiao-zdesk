@@ -114,6 +114,12 @@ impl WindowState {
     }
     /// Opens a folder clicked in the navigation tree in the active tab.
     pub(super) unsafe fn navigate_from_tree(&mut self,location:ShellLocation) {
+        if matches!(&location,ShellLocation::Shell{parsing_name,..} if zsdesk_windows::shell::is_power_options_name(parsing_name)){
+            if let Err(error)=unsafe{zsdesk_windows::shell::open_power_options(self.hwnd)}{
+                self.show_message(zsdesk_core::tr_format!("无法打开电源选项：{error}",error=error));
+            }
+            return;
+        }
         unsafe {self.navigate_active(location,true,false);}
     }
     /// Opens a folder invoked from the current folder view and retains whether

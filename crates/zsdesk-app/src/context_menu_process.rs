@@ -986,9 +986,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         if request.mode.prewarm(){
             let effective=zsdesk_windows::shell::menu::context_menu_options();
             if effective.drawn { zsdesk_windows::shell::menu::prepare_drawn_runtime()?; }
-            let legacy=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
-            let warm_background=legacy && request.mode==Mode::PrepareBackground;
-            let warm_shell_handlers=effective.drawn || warm_background;
+            // Native Windows 11 first-page commands use a separate presenter.
+            // Warm classic Shell handlers only when the requested presentation
+            // will actually query them.
+            let warm_shell_handlers=effective.drawn||!effective.modern;
             if request.folder.is_some() && warm_shell_handlers {
                 if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
                     background_view::prepare_folder(folder,&request,events)?;

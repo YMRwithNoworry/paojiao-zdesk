@@ -1,4 +1,5 @@
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, ffi::OsString, path::PathBuf};
+use std::os::windows::ffi::OsStringExt;
 
 use windows::{
     core::{Error, HRESULT, Interface, Result, PCWSTR, PWSTR},
@@ -84,6 +85,45 @@ pub fn is_recycle_bin_name(name:&str)->bool{
     let name=name.get(..6).filter(|prefix|prefix.eq_ignore_ascii_case("shell:")).map_or(name,|_|&name[6..]);
     name.eq_ignore_ascii_case("RecycleBinFolder")||name.eq_ignore_ascii_case("::{645FF040-5081-101B-9F08-00AA002F954E}")
 }
+
+/// Whether a Shell parsing name identifies the Power Options control-panel item.
+pub fn is_power_options_name(name:&str)->bool{
+    const POWER_OPTIONS_CLSID:&str="::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}";
+    const CONTROL_PANEL_PREFIX:&str="::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\\";
+    let name=name.trim();
+    let name=name.get(..6).filter(|prefix|prefix.eq_ignore_ascii_case("shell:")).map_or(name,|_|&name[6..]);
+    name.eq_ignore_ascii_case(POWER_OPTIONS_CLSID)
+        ||name.get(..CONTROL_PANEL_PREFIX.len()).is_some_and(|prefix|prefix.eq_ignore_ascii_case(CONTROL_PANEL_PREFIX))
+            &&name.get(CONTROL_PANEL_PREFIX.len()..).is_some_and(|tail|tail.eq_ignore_ascii_case(POWER_OPTIONS_CLSID))
+}
+
+/// Whether a Shell item is the Power Options control-panel item.
+pub fn is_power_options_item(item:&IShellItem)->bool{
+    unsafe{item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)}.ok()
+        .is_some_and(|name|is_power_options_name(&unsafe{take_pwstr(name)}))
+}
+
+/// Opens Windows Power Options from its virtual Control Panel entry.
+///
+/// # Safety
+///
+/// `owner` must be null or a valid window handle.
+pub unsafe fn open_power_options(owner:HWND)->Result<()>{
+    let mut system_directory=[0u16;32768];
+    let length=unsafe{windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut system_directory))}as usize;
+    if length==0||length>=system_directory.len(){
+        return Err(Error::new(HRESULT(0x80004005u32 as i32),"Failed to resolve the Windows system directory"));
+    }
+    let mut executable=OsString::from_wide(&system_directory[..length]);
+    executable.push("\\control.exe");
+    let executable=wide(&executable.to_string_lossy());
+    let result=unsafe{ShellExecuteW(Some(owner),windows::core::w!("open"),PCWSTR(executable.as_ptr()),
+        windows::core::w!("/name Microsoft.PowerOptions"),PCWSTR::null(),SW_SHOWNORMAL)};
+    if result.0 as isize<=32{
+        Err(Error::new(HRESULT((0x8007_0000u32|result.0 as u32) as i32),"Failed to open Windows Power Options"))
+    }else{Ok(())}
+}
+
 pub(crate) fn is_recycle_bin_item(item:&IShellItem)->bool{
     unsafe{item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)}.ok().is_some_and(|name|is_recycle_bin_name(&unsafe{take_pwstr(name)}))
 }
@@ -285,7 +325,7 @@ mod contract_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{is_this_pc, normalized_shell_parsing_name, parsing_title};
+    use super::{is_power_options_name, is_this_pc, normalized_shell_parsing_name, parsing_title};
 
     #[test]
     fn namespace_identity_does_not_require_a_reparseable_display_name()->windows::core::Result<()>{
@@ -357,6 +397,36 @@ mod tests {
         assert!(super::is_recycle_bin_name("::{645FF040-5081-101B-9F08-00AA002F954E}"));
         assert!(!super::is_recycle_bin_name("::{645FF040-5081-101B-9F08-00AA002F954E}\\deleted-file"));
         assert!(!super::is_recycle_bin_name(r"C:\RecycleBinFolder"));
+    }
+
+    #[test]
+    fn power_options_detection_handles_shell_and_control_panel_names(){
+        for value in [
+            "::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}",
+            "::{025a5937-a6be-4686-a844-36fe4bec8b6d}",
+            "shell:::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}",
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\\::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}",
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\\::{025a5937-a6be-4686-a844-36fe4bec8b6d}",
+        ]{assert!(is_power_options_name(value),"{value:?}");}
+        for value in [
+            "::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}\\Settings",
+            "::{11111111-1111-1111-1111-111111111111}\\::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}",
+            "C:\\PowerOptions",
+            "Power Options",
+        ]{assert!(!is_power_options_name(value),"{value:?}");}
+    }
+
+    #[test]
+    fn detects_the_real_windows_power_options_item()->windows::core::Result<()>{
+        use windows::Win32::{System::Ole::{OleInitialize,OleUninitialize},UI::Shell::{IShellItem,SHCreateItemFromParsingName}};
+        use windows::core::PCWSTR;
+        unsafe{OleInitialize(None)}?;
+        struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
+        let parsing_name="::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\\::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}";
+        let parsing_name:Vec<u16>=parsing_name.encode_utf16().chain(Some(0)).collect();
+        let item:IShellItem=unsafe{SHCreateItemFromParsingName(PCWSTR(parsing_name.as_ptr()),None)}?;
+        assert!(super::is_power_options_item(&item));
+        Ok(())
     }
 
     #[test]
