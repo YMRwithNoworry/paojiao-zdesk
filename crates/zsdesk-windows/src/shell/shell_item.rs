@@ -115,10 +115,10 @@ pub unsafe fn open_power_options(owner:HWND)->Result<()>{
         return Err(Error::new(HRESULT(0x80004005u32 as i32),"Failed to resolve the Windows system directory"));
     }
     let mut executable=OsString::from_wide(&system_directory[..length]);
-    executable.push("\\control.exe");
+    executable.push("\\rundll32.exe");
     let executable=wide(&executable.to_string_lossy());
     let result=unsafe{ShellExecuteW(Some(owner),windows::core::w!("open"),PCWSTR(executable.as_ptr()),
-        windows::core::w!("/name Microsoft.PowerOptions"),PCWSTR::null(),SW_SHOWNORMAL)};
+        windows::core::w!("shell32.dll,Control_RunDLL powercfg.cpl"),PCWSTR::null(),SW_SHOWNORMAL)};
     if result.0 as isize<=32{
         Err(Error::new(HRESULT((0x8007_0000u32|result.0 as u32) as i32),"Failed to open Windows Power Options"))
     }else{Ok(())}
