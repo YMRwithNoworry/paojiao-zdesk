@@ -2486,6 +2486,7 @@ impl DesktopHost {
             entry(zsdesk_core::i18n::text("退出桌面格子"), "quit", true, false),
         ];
         if crate::edition::DESKTOP_ONLY {
+            let session=crate::storage::load_or_default(&self.explorer_config).unwrap_or_else(|_|crate::storage::default_session());
             let integration=zsdesk_windows::integration::current();
             let forward=if integration==zsdesk_windows::integration::Integration::Default{
                 session.ui.forward_unhandled_windows
