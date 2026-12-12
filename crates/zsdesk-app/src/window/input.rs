@@ -824,7 +824,7 @@ impl WindowState {
         };
         // The menu shows the effective navigation expansion (system default included).
         let mut menu_ui=self.session.ui.clone();
-        if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;}
+        if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;}
         menu_ui.navigation_auto_expand=Some(self.navigation_auto_expand());
         menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::THEMED)
     }
@@ -844,9 +844,6 @@ impl WindowState {
             return true;
         }
         if id.starts_with("appearance-") { if crate::edition::THEMED || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); } return true; }
-        if id=="integration-file-dialog-takeover" {
-            self.toggle_file_dialog_takeover();return true;
-        }
         if id=="integration-forward-unhandled" {
             self.session.ui.forward_unhandled_windows=!self.session.ui.forward_unhandled_windows;self.save();
             let _=crate::quick_search::start_if_enabled(&self.config_path);return true;
@@ -970,7 +967,6 @@ impl WindowState {
                     },Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存窗口接管设置：{error:#}", error=error)),
                 }
             },
-            Some("integration-file-dialog-takeover") => self.toggle_file_dialog_takeover(),
             Some("bookmark") => self.add_current_bookmark(),
             Some("folder-options") => open_folder_options(),
             Some(id) if menus::apply_interface_setting(&mut self.session.ui.clone(), id) => self.apply_interface_choice(id),

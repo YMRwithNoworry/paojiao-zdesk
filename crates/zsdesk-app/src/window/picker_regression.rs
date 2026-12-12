@@ -116,11 +116,10 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         ensure!(matches!(submitted,Outcome::Selected{paths,..} if paths==vec![expected]),"wrong selected/current folder");
         ensure!(fs::read(&profile)?==before,"folder picker overwrote session");drop(fixture);
     }
-    storage::save_file_dialog_takeover(&profile,false)?;
     let mut stale=WindowState::new(saved.clone(),profile.clone(),None,false);stale.save();
-    let stored=storage::load(&profile)?;ensure!(!stored.ui.file_dialog_takeover&&stored.tabs==saved.tabs,"takeover switch was overwritten by an existing window");
+    let stored=storage::load(&profile)?;ensure!(stored.tabs==saved.tabs,"picker overwrote the explorer tab session");
     let mut foreground_pid=0;unsafe{GetWindowThreadProcessId(GetForegroundWindow(),Some(&mut foreground_pid));}ensure!(foreground_pid!=std::process::id(),"fixture became the foreground application");
-    Ok(serde_json::json!({"shared_explorer_tabs":true,"native_filter":true,"single_and_multiple_selection":true,"choose_and_cancel":true,"visible_hit_tested_actions_dpi":[96,144,192],"select_current_and_child_folders":true,"file_folder_contract_separation":true,"profile_unchanged":true,"switch_survives_existing_window_save":true,"offscreen_no_input":true,"owned_windows_destroyed":true}))
+    Ok(serde_json::json!({"shared_explorer_tabs":true,"native_filter":true,"single_and_multiple_selection":true,"choose_and_cancel":true,"visible_hit_tested_actions_dpi":[96,144,192],"select_current_and_child_folders":true,"file_folder_contract_separation":true,"profile_unchanged":true,"offscreen_no_input":true,"owned_windows_destroyed":true}))
 }
 #[test]
 #[ignore="Full shared explorer picker on owned offscreen windows without input"]

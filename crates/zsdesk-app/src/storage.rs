@@ -71,6 +71,21 @@ pub fn load_or_default(path: &Path) -> Result<ExplorerSession> {
     if path.try_exists()? { load(path) } else { Ok(default_session()) }
 }
 
+pub fn disable_legacy_file_dialog_takeover(path: &Path) -> Result<bool> {
+    if !path.try_exists()? { return Ok(false); }
+    let _write = SAVE_LOCK.lock().map_err(|_| anyhow::anyhow!("会话保存锁异常"))?;
+    let mut session = load(path)?;
+    let contents = fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let profile: serde_json::Value = serde_json::from_str(&contents).context("invalid explorer session")?;
+    let stored_setting = profile.get("ui").and_then(serde_json::Value::as_object)
+        .and_then(|ui| ui.get("file_dialog_takeover").or_else(|| ui.get("file_dialog_tabs")))
+        .and_then(serde_json::Value::as_bool);
+    if stored_setting == Some(false) { return Ok(false); }
+    session.ui.legacy_file_dialog_takeover = false;
+    save_unlocked(path, &session)?;
+    Ok(true)
+}
+
 pub fn default_session() -> ExplorerSession {
     let mut session = ExplorerSession::default();
     session.ui.search_backend_configured=true;
@@ -92,10 +107,6 @@ pub fn save_startup_location(path:&Path,location:&zsdesk_core::model::explorer::
 pub fn save_new_tab_location(path:&Path,location:&zsdesk_core::model::explorer::NewTabLocation)->Result<()> {
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.new_tab_location=location.clone();save_unlocked(path,&session)
-}
-pub fn save_file_dialog_takeover(path:&Path,enabled:bool)->Result<()>{
-    let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
-    let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.file_dialog_takeover=enabled;save_unlocked(path,&session)
 }
 pub fn save_forwarding(path:&Path,registered:bool,enabled:bool)->Result<()>{
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;

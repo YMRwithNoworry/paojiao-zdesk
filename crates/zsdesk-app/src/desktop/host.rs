@@ -2486,7 +2486,6 @@ impl DesktopHost {
             entry(zsdesk_core::i18n::text("退出桌面格子"), "quit", true, false),
         ];
         if crate::edition::DESKTOP_ONLY {
-            let session=crate::storage::load_or_default(&self.explorer_config).unwrap_or_else(|_|crate::storage::default_session());
             let integration=zsdesk_windows::integration::current();
             let forward=if integration==zsdesk_windows::integration::Integration::Default{
                 session.ui.forward_unhandled_windows
@@ -2497,7 +2496,6 @@ impl DesktopHost {
                 entry(zsdesk_core::i18n::text("默认用 ZSDesk 打开文件夹、磁盘、此电脑和 Win+E"),"integration-default",true,integration==zsdesk_windows::integration::Integration::Default),
                 MenuItemSpec::Separator,
                 entry(zsdesk_core::i18n::text("接管系统浏览窗口"),"integration-forward-unhandled",true,forward),
-                entry(zsdesk_core::i18n::text("接管文件选择窗口（多标签）"),"integration-file-dialog-takeover",true,session.ui.file_dialog_takeover),
             ];
             items.push(submenu(zsdesk_core::i18n::text("系统集成"),system_items));
         }
@@ -2605,7 +2603,6 @@ impl DesktopHost {
             },
             "integration-off"|"integration-context"|"integration-default"=>self.apply_system_integration(id),
             "integration-forward-unhandled"=>self.toggle_system_window_forwarding(),
-            "integration-file-dialog-takeover"=>self.toggle_file_dialog_takeover(),
             "quit" => return After::Quit,
             id if id.starts_with("theme-") => {
                 self.config.settings.theme = match id { "theme-light" => FenceTheme::Light, "theme-system" => FenceTheme::System, _ => FenceTheme::Dark };
@@ -2875,17 +2872,6 @@ impl DesktopHost {
         }
         if let Err(error) = crate::quick_search::start_if_enabled(&self.explorer_config) {
             self.notify_error(&format!("后台系统窗口接管未启动：{error:#}"));
-        }
-    }
-
-    fn toggle_file_dialog_takeover(&mut self) {
-        let enabled = crate::storage::load_or_default(&self.explorer_config).is_ok_and(|session| session.ui.file_dialog_takeover);
-        if let Err(error) = crate::storage::save_file_dialog_takeover(&self.explorer_config, !enabled) {
-            self.notify_error(&format!("文件选择窗口接管设置未保存：{error:#}"));
-            return;
-        }
-        if let Err(error) = crate::quick_search::start_if_enabled(&self.explorer_config) {
-            self.notify_error(&format!("文件选择窗口接管未启动：{error:#}"));
         }
     }
 

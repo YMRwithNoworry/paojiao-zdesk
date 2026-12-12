@@ -9,17 +9,13 @@ use std::path::{Path,PathBuf};
 use anyhow::{Context,Result};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Action {Open,Settings,Resident,Stop,Status,EnableAtLogin,Disable}
-pub(crate) fn dialog_enabled(profile:&Path)->bool{
-    crate::storage::load_or_default(profile).is_ok_and(|session|session.ui.file_dialog_takeover)
-}
-
 pub fn launch(profile: &Path, settings: bool) -> Result<()> {
     if control::signal(profile, if settings { "settings" } else { "open" })? { return Ok(()); }
     spawn_utility(profile,if settings {"--quick-search-settings"}else{"--quick-search"})
 }
 
 pub(crate) fn needs_background(profile:&Path)->bool{
-    crate::explorer_forwarder::owns_integration(profile)||crate::explorer_forwarder::enabled(profile)||dialog_enabled(profile)
+    crate::explorer_forwarder::owns_integration(profile)||crate::explorer_forwarder::enabled(profile)
 }
 
 pub fn start_if_enabled(profile: &Path) -> Result<()> {
@@ -45,23 +41,6 @@ pub(crate) fn spawn_utility(profile:&Path,action:&str)->Result<()> {
     unsafe {CreateProcessW(PCWSTR(name.as_ptr()),Some(PWSTR(command.as_mut_ptr())),None,None,false,CREATE_NO_WINDOW,None,PCWSTR::null(),&startup,&mut process)?;}
     let _=unsafe{CloseHandle(process.hThread)};let _=unsafe{CloseHandle(process.hProcess)};
     Ok(())
-}
-
-#[cfg(test)]
-mod tests{
-    use super::*;
-
-    #[test]
-    fn missing_session_uses_the_default_file_dialog_preference(){
-        let directory=std::env::temp_dir().join(format!("zsdesk-dialog-preference-{}-{}",std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let profile=directory.join("explorer-session.json");
-        assert!(dialog_enabled(&profile));
-        crate::storage::save_file_dialog_takeover(&profile,false).unwrap();
-        assert!(!dialog_enabled(&profile));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
 }
 
 pub fn run(profile: PathBuf, action: Action) -> Result<()> {
@@ -93,6 +72,5 @@ pub fn run(profile: PathBuf, action: Action) -> Result<()> {
         crate::win_e_bridge::report_error(&profile, &format!("{error:#}")); None
     });
     let _explorer_forwarder=crate::explorer_forwarder::Bridge::start(&profile)?;
-    let _file_dialog_takeover=crate::file_dialog_takeover::Bridge::start(&profile)?;
     resident::run(profile,action,&instance)
 }

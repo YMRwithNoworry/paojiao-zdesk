@@ -15,7 +15,7 @@ static WINDOW_BACKGROUND_IDLE:std::sync::atomic::AtomicBool=std::sync::atomic::A
 static WINDOW_BACKGROUND_STOPPED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn stop_unowned_background()->bool{
     use std::sync::atomic::Ordering;
-    if !WINDOW_BACKGROUND_IDLE.load(Ordering::Acquire)||crate::file_dialog_takeover::has_active_dialog(){return false;}
+    if !WINDOW_BACKGROUND_IDLE.load(Ordering::Acquire){return false;}
     WINDOW_BACKGROUND_STOPPED.store(true,Ordering::Release);true
 }
 pub fn exiting()->bool{EXIT_REQUESTED.load(std::sync::atomic::Ordering::Acquire)}

@@ -513,8 +513,10 @@ pub struct ExplorerUi {
     pub forward_unhandled_windows: bool,
     /// Opt-in forwarding while a file window is open, without default-handler registration.
     pub forward_while_running: bool,
-    #[serde(alias="file_dialog_tabs")]
-    pub file_dialog_takeover: bool,
+    /// Kept false in the serialized profile so a background process from an
+    /// older version also leaves native file selection dialogs untouched.
+    #[serde(rename="file_dialog_takeover",alias="file_dialog_tabs")]
+    pub legacy_file_dialog_takeover: bool,
     pub preview_provider: PreviewProviderPreference,
     pub navigation_auto_expand: Option<bool>,
     pub navigation_show_libraries: Option<bool>,
@@ -557,7 +559,7 @@ impl Default for ExplorerUi {
             hover_preview: false, archives_open_externally: false, preview_provider: PreviewProviderPreference::System,
             forward_unhandled_windows: true,
             forward_while_running: false,
-            file_dialog_takeover: true,
+            legacy_file_dialog_takeover: false,
             navigation_auto_expand: None,navigation_show_libraries:None,navigation_show_recycle_bin:true,navigation_show_network:true,navigation_expand_this_pc:None,
             appearance: AppearancePreferences::default(),
             window: None }

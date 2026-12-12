@@ -971,7 +971,7 @@ impl WindowState {
                 Err(error)=>{diagnostics::record("session","ownership-check-failed",None);crate::runtime::trace(&format!("session ownership: {error:#}"));},
             }
         }
-        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;self.session.ui.folder_layouts=saved.ui.folder_layouts;}
+        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.folder_layouts=saved.ui.folder_layouts;}
         if let Some(options)=crate::context_preferences::current(&self.config_path){self.session.ui.context_menu=options;}
         match storage::save_window_with_shared_preferences(&self.config_path,&self.canonical_session(),self.secondary_window,&self.search_saved_preferences,&self.bookmarks_saved){
             Ok((preferences,bookmarks))=>{
@@ -986,11 +986,6 @@ impl WindowState {
             },
             Err(e)=>self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e)),
         }
-    }
-
-    fn toggle_file_dialog_takeover(&mut self){
-        let value=!storage::load(&self.config_path).map_or(self.session.ui.file_dialog_takeover,|saved|saved.ui.file_dialog_takeover);
-        match storage::save_file_dialog_takeover(&self.config_path,value){Ok(())=>{self.session.ui.file_dialog_takeover=value;let _=crate::quick_search::start_if_enabled(&self.config_path);},Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存文件选择设置：{error}", error=error))}
     }
 
     fn remember_placement(&mut self) {

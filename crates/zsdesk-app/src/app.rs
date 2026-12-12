@@ -271,6 +271,16 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     let opts = parse(args.iter().cloned())?;
     let config = std::path::absolute(opts.profile.as_ref().map(|p| p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?;
     if !in_host{crate::language::initialize_profile(&config);}
+    let mut legacy_profile_created = false;
+    if !in_host {
+        if !config.try_exists()? && crate::quick_search::control::running(&config) {
+            storage::save(&config, &storage::default_session())?;
+            legacy_profile_created = true;
+            let _ = crate::quick_search::control::signal(&config, "reload");
+        } else if storage::disable_legacy_file_dialog_takeover(&config)? {
+            let _ = crate::quick_search::control::signal(&config, "reload");
+        }
+    }
     if !in_host&&managed(&opts){return crate::runtime::run(config,args);}
     let desktop_config = config.with_file_name("desktop-fences.json");
     if opts.integration_enable{
@@ -335,7 +345,7 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     let _instance = if opts.new_window { None } else {
         let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref())? else {return Ok(());}; Some(instance)
     };
-    let loaded = if config.try_exists()? { Some(storage::load(&config)?) } else { None };
+    let loaded = if legacy_profile_created { None } else if config.try_exists()? { Some(storage::load(&config)?) } else { None };
     let session=prepare_window_session(loaded,requested,opts.new_window);
     window::run(session, config, selection, !opts.classic,opts.new_window,opts.focus_search.then_some(opts.search_settings))
 }
